@@ -11,7 +11,7 @@
          Tools()).serve()
 """
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from .chat import Chat, Config, Incoming, Lines, Tap  # noqa: E402
 from .memory import Memory, Recorder  # noqa: E402

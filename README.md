@@ -16,17 +16,15 @@ You write the tools, and telegrammar runs the conversation. It sends short bubbl
 
 ## Install
 
-telegrammar needs Python 3.11 or later and `httpx`. It is not on PyPI yet, so install it from a clone of the repository.
+telegrammar needs Python 3.11 or later and `httpx`.
 
 ```bash
-# Get the code
+# Install the library
+pip install telegrammar
+
+# Or work on it: clone the repository, then install it with pytest
 git clone https://github.com/klee-repos/telegrammar.git
 cd telegrammar
-
-# Install the library (recommended)
-pip install -e .
-
-# Or install it with pytest, to run the tests
 pip install -e '.[test]'
 ```
 

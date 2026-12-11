@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- First release on PyPI: `pip install telegrammar`. MIT license, package metadata. The code is the same as 0.2.0.
+
 ## 0.2.0
 
 New:

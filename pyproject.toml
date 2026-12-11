@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,8 +7,25 @@ name = "telegrammar"
 dynamic = ["version"]
 description = "A Telegram chat agent that texts like a person: Claude, your tools, short bubbles, reactions, and confirmations by button or yes."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Kevin Lee" }]
+keywords = ["telegram", "claude", "chatbot", "agent", "bot"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Communications :: Chat",
+]
 requires-python = ">=3.11"
 dependencies = ["httpx>=0.27"]
+
+[project.urls]
+Homepage = "https://github.com/klee-repos/telegrammar"
+Source = "https://github.com/klee-repos/telegrammar"
+Changelog = "https://github.com/klee-repos/telegrammar/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
