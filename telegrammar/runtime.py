@@ -287,13 +287,17 @@ class ClaudeCLI:
             if "--max-turns" in err and "unknown option" in err.lower():
                 raise AgentError(err.strip()[-300:], "flag")
             raise AgentError("the agent never showed its tool list", "tools")
+        if result is not None:
+            rec["output"] = result
+            # claude can exit 1 after an error result line ("Not logged in", a usage limit):
+            # the result text names the cause, so it goes in the error before the exit code.
+            if result.get("is_error") or result.get("subtype", "success") != "success":
+                why = result.get("result") or result.get("subtype") or str(result)
+                raise AgentError(f"the agent reported an error: {str(why)[-300:]}")
         if proc.returncode != 0:
             raise AgentError(f"the agent exited {proc.returncode}: {rec['stderr'].strip()[-300:]}")
         if result is None:
             raise AgentError("the agent gave no result line")
-        rec["output"] = result
-        if result.get("is_error") or result.get("subtype", "success") != "success":
-            raise AgentError(f"the agent reported an error: {str(result)[-300:]}")
         text = result.get("result")
         if not isinstance(text, str) or not text.strip():
             raise AgentError("the agent gave an empty answer")

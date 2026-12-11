@@ -23,6 +23,7 @@ $FAKE_CHAT_BUILTINS (a comma list) names the built-in tools the chat must allow;
 init tool list. $FAKE_CHAT_REJECT names a flag: with it in argv, the fake exits 1 with
 "error: unknown option '<flag>'", as an older claude does.
 A step with "sleep_before_result": seconds waits after its calls, before the result line.
+A step with "error_result": TEXT prints an error result line with that text and exits 1.
 """
 import json
 import os
@@ -201,6 +202,11 @@ def main() -> int:
             fh.write(json.dumps({"owner": owner, "results": results}, default=str) + "\n")
     if step and step.get("sleep_before_result"):
         time.sleep(float(step["sleep_before_result"]))
+    if step and step.get("error_result"):
+        # As claude does on "Not logged in" or a usage limit: an error result line, then exit 1.
+        out({"type": "result", "subtype": "success", "is_error": True,
+             "result": step["error_result"], "total_cost_usd": 0, "num_turns": turns})
+        return 1
     say = step["say"] if step and "say" in step else "Hello."
     out({"type": "assistant", "message": {"id": "msg_fake_final", "role": "assistant",
                                           "content": [{"type": "text", "text": say}]}})

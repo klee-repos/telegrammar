@@ -29,6 +29,7 @@ import os
 import queue
 import secrets
 import signal
+import sys
 import threading
 import time
 import traceback
@@ -74,7 +75,7 @@ class Lines:
     tapped_no: str = "✕ No"
     tap_cancelled: str = "OK, I won't."
     tap_expired: str = "That question has expired. Ask me again."
-    tap_failed: str = "That didn't go through, so nothing changed. Ask me and I'll check why."
+    tap_failed: str = "That didn't go through. Ask me and I'll check what happened."
     # A tap that waited while the chat was offline (Tap.stale) on code's own Yes/No.
     tap_offline: str = ("I was offline when you tapped that, so nothing happened. Tap again if "
                         "you still want it.")
@@ -308,6 +309,7 @@ class Chat:
         self._side_thread: threading.Thread | None = None
         # The last good getUpdates (wall seconds), for Tap.stale.
         self._last_poll: float | None = None
+        self._peek_failed = False          # a peek failed since the last good poll
         self._poll_saved = 0.0
         self._replay = False              # at_least_once: the last turn's rows run again
 
@@ -521,7 +523,9 @@ class Chat:
                     rid = self._owner_rows.pop((inc.chat_id, mid), None) if mid else None
                     if rid is None:
                         rid = self.memory.owner(t, mid, inc.chat_id)
-                    first_id = rid if first_id is None else first_id
+                    # 0: the poll could not store the text. Do not try again, and keep the
+                    # whole history (first_id None), as when the store fails here.
+                    first_id = (rid or None) if first_id is None else first_id
             self.tools.begin_turn(inc.texts, ids, inc.replied_to, inc.reply_to_id, first_id,
                                   replies=inc.replies, reply_ids=inc.reply_ids)
             self.tools.turn.proactive = proactive
@@ -921,6 +925,7 @@ class Chat:
         prev = self._last_poll
         stale = prev is None or now - prev > self.cfg.tap_stale_s
         self._last_poll = now
+        self._peek_failed = False
         if now - self._poll_saved >= 10.0 or stale:
             self._poll_saved = now
             try:
@@ -942,6 +947,7 @@ class Chat:
         while not stop.wait(self.cfg.peek_every_s):
             ups = self.tg.peek(self._offset)
             if ups is None:
+                self._peek_failed = True     # the end of poll_once must not call this a good poll
                 continue
             stale = self._good_poll()
             for u in ups:
@@ -1179,7 +1185,11 @@ class Chat:
                 self._peeked = {u for u in self._peeked if u >= offset}
                 handled = sorted(self._handled)
             if self.live:
-                self.memory.kv_set(HANDLED_KEY, json.dumps(handled))
+                try:
+                    self.memory.kv_set(HANDLED_KEY, json.dumps(handled))
+                except Exception as exc:  # noqa: BLE001  the set in memory still holds them
+                    trace.emit("chat.handled_save_failed", severity="WARNING",
+                               error=f"{type(exc).__name__}: {exc}")
             for cq in taps:
                 try:
                     self.tap(cq, stale=stale_taps)
@@ -1234,7 +1244,9 @@ class Chat:
             self.stop.set()
         # The loop was alive to here: a tap in the next poll is not "offline". Memory only; the
         # kv save and a TelegramError (which raises before this line) keep the offline cases.
-        self._last_poll = self.wall()
+        # A peek that failed during the turn keeps the last good time: Telegram was not reached.
+        if not self._peek_failed:
+            self._last_poll = self.wall()
         return offset, (time.monotonic() - t0) if (updates or ran) else 0.0, True
 
     def _bring_up(self) -> bool:
@@ -1270,8 +1282,13 @@ class Chat:
             self.tg.get_me()
         except TelegramError as exc:
             if "HTTP 401" in str(exc):
-                raise SystemExit("telegrammar: the Bot API refused the token (401). Set a "
-                                 "token from @BotFather.") from None
+                # Exit 2: a unit with RestartPreventExitStatus=2 stops, not a restart loop.
+                # The text goes to the trace too, because a unit often sends stderr to null.
+                why = ("telegrammar: the Bot API refused the token (401). Set a token from "
+                       "@BotFather.")
+                trace.emit("chat.token_refused", severity="ERROR", error=why)
+                print(why, file=sys.stderr, flush=True)
+                raise SystemExit(2) from None
             trace.emit("chat.get_me_failed", severity="WARNING", error=str(exc))
         cmds = [(n, c.help or n) for n, c in sorted(self.tools.commands.items())]
         if "help" not in self.tools.commands:
@@ -1292,8 +1309,13 @@ class Chat:
             trace.emit("chat.poll_time_failed", severity="WARNING",
                        error=f"{type(exc).__name__}: {exc}")
             self._last_poll = None
-        raw = self.memory.kv_get(HANDLED_KEY) if self.live else None
-        self._handled = set(json.loads(raw)) if raw else set()
+        try:
+            raw = self.memory.kv_get(HANDLED_KEY) if self.live else None
+            self._handled = set(json.loads(raw)) if raw else set()
+        except Exception as exc:  # noqa: BLE001  start with none: the offset still holds
+            trace.emit("chat.handled_load_failed", severity="WARNING",
+                       error=f"{type(exc).__name__}: {exc}")
+            self._handled = set()
         if self.cfg.intake == "at_least_once":
             self._resume_intake()
 

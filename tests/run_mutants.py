@@ -19,6 +19,22 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # name: (file, old text, new text, tests that must fail)
 MUTANTS = {
+    "zero-row-drops-history": ("chat.py", "                    first_id = (rid or None) if first_id is None else first_id",
+                               "                    first_id = rid if first_id is None else first_id",
+                               ["tests/test_v02.py::test_a_text_the_poll_could_not_store_keeps_the_history"]),
+    "error-result-lost": ("runtime.py", "        if result is not None:\n            rec[\"output\"] = result\n",
+                          "        if False:\n            rec[\"output\"] = result\n",
+                          ["tests/test_v02.py::test_an_error_result_before_exit_1_keeps_its_text"]),
+    "token-exit-1": ("chat.py", "                raise SystemExit(2) from None",
+                     "                raise SystemExit(why) from None",
+                     ["tests/test_v02.py::test_a_refused_token_logs_once_and_exits_2",
+                      "tests/test_v02.py::test_a_bad_token_stops_with_a_clear_line"]),
+    "failed-peek-refreshes": ("chat.py", "        if not self._peek_failed:\n            self._last_poll = self.wall()",
+                              "        if True:\n            self._last_poll = self.wall()",
+                              ["tests/test_v02.py::test_a_peek_that_fails_in_a_turn_keeps_the_last_good_poll"]),
+    "handled-save-unguarded": ("chat.py", "                except Exception as exc:  # noqa: BLE001  the set in memory still holds them",
+                               "                except ZeroDivisionError as exc:  # noqa: BLE001  the set in memory still holds them",
+                               ["tests/test_v02.py::test_a_handled_ids_save_that_fails_does_not_stop_the_chat"]),
     "any-chat": ("chat.py", 'return chat.get("type") == "private" and str(chat.get("id")) in chats',
                  "return True", ["tests/test_v02.py::test_a_stranger_gets_the_line_once"]),
     "forwarded-runs": ("chat.py", 'FORWARD_KEYS = ("forward_origin", "forward_date", "forward_from", '

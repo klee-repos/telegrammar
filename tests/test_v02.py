@@ -595,9 +595,10 @@ def test_a_bad_token_stops_with_a_clear_line(env, tmp_path):
                  state_dir=tmp_path / "x", api=tg.url, claude_bin=FAKE_CLAUDE,
                  react_model="off")
     chat = Chat(cfg, Shop())
-    with pytest.raises(SystemExit, match="refused the token"):
+    with pytest.raises(SystemExit) as ex:
         chat.run()
     chat.close()
+    assert ex.value.code == 2
 
 
 def test_a_second_serve_keeps_the_first_pid(tmp_path):
@@ -838,3 +839,101 @@ def test_a_strangers_tap_gets_an_empty_answer(env):
     tg.tap(tg.sent_id("A card."), "app:go", from_id="999")
     step(chat)
     assert tools.taps == [] and len(tg.tap_answers) == 1
+
+
+# ---------------------------------------------------------------------- R3 fixes
+def _sink(seen):
+    trace.set_sink(lambda k, s, f: seen.append((k, s, f)))
+
+
+def test_an_error_result_before_exit_1_keeps_its_text(env):
+    # claude exits 1 after an error result line ("Not logged in"): the error names the cause.
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new()
+    errs = []
+    tools.on_error = lambda exc: errs.append(str(exc))
+    set_plan({"match": "hi", "error_result": "Not logged in · Please run /login"})
+    tg.push("hi")
+    step(chat)
+    assert errs and "Not logged in" in errs[-1], errs
+
+
+def test_a_refused_token_logs_once_and_exits_2(env, capsys):
+    tg, new, set_plan, step, runs, tmp = env
+    seen = []
+    _sink(seen)
+    cfg = Config(name="shop", token="bad:token", owner_chats=[tg.chat_id],
+                 state_dir=tmp / "x", api=tg.url, claude_bin=FAKE_CLAUDE, react_model="off")
+    chat = Chat(cfg, Shop())
+    try:
+        with pytest.raises(SystemExit) as ex:
+            chat.run()
+    finally:
+        trace.set_sink(None)
+        chat.close()
+    assert ex.value.code == 2
+    assert "refused the token" in capsys.readouterr().err
+    assert [k for k, s, f in seen if k == "chat.token_refused" and s == "ERROR"]
+
+
+def test_a_peek_that_fails_in_a_turn_keeps_the_last_good_poll(env):
+    # Telegram was not reached during the turn: a tap read after it is stale.
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new()
+    clock = [time.time()]
+    chat.wall = lambda: clock[0]
+    step(chat)                                   # a good poll at clock[0]
+    good = chat._last_poll
+
+    def failed_peek(offset):
+        clock[0] = good + 120                    # two minutes with no good poll
+        return None
+    chat.tg.peek = failed_peek
+    set_plan({"match": "slow", "say": "Done.", "sleep_before_result": 1.0})
+    tg.push("slow one")
+    step(chat)
+    assert tg.texts()[-1] == "Done."
+    assert chat._last_poll == good
+    chat.send_off(tg.chat_id, "A card.", buttons=[[{"text": "Go", "callback_data": "app:go"}]])
+    tg.tap(tg.sent_id("A card."), "app:go")
+    step(chat)
+    assert tools.taps[-1][2] is True
+
+
+def test_a_handled_ids_save_that_fails_does_not_stop_the_chat(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new()
+    real = chat.memory.kv_set
+
+    def broken(key, value):
+        if key == "telegram_handled_ids":
+            raise OSError("disk is read-only")
+        return real(key, value)
+    chat.memory.kv_set = broken
+    seen = []
+    _sink(seen)
+    try:
+        tg.push("hello")
+        step(chat)
+    finally:
+        trace.set_sink(None)
+    assert tg.texts()[-1] == "Hello."
+    assert [k for k, s, f in seen if k == "chat.handled_save_failed"]
+
+
+def test_a_text_the_poll_could_not_store_keeps_the_history(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new()
+    tg.push("first words")
+    step(chat)
+    real = chat.memory.owner
+    chat.memory.owner = lambda *a, **k: None       # chat.db cannot store the next text
+    tg.push("second words")
+    step(chat)
+    chat.memory.owner = real
+    assert "first words" in runs()[-1]["prompt"].split("The owner's new message")[0]
+
+
+def test_the_tap_failed_line_never_says_nothing_changed():
+    assert "nothing changed" not in Config(name="x", token="t", owner_chats=["1"],
+                                           state_dir="/tmp/x").lines.tap_failed
