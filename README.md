@@ -1,71 +1,144 @@
-# telegrammar
+<div align="center">
 
-A Telegram chat agent that texts like a person. You write the tools; telegrammar runs Claude
-with them and handles the conversation: short paced bubbles, an emoji reaction on every
-message, a "one sec, checking" before slow work, memory of the last day, and actions that wait
-for your yes — typed or tapped.
-
-```python
-from telegrammar import Chat, Config, Toolbox, Unnamed, tool
-
-class Shop(Toolbox):
-    @tool("How many tins of each tea are in stock.")
-    def stock(self):
-        return {"green": 12, "black": 3}
-
-    @tool("Order more tins of a tea.", action=True, ask="order {count} tins of {tea}")
-    def order(self, tea: str, count: int):
-        if tea not in " ".join(self.turn.owner_texts) and not self.confirmed:
-            raise Unnamed("The owner did not name the tea.")   # code asks first
-        self.acted(tea, f"Ordered {count} tins of {tea}.")
-        return {"done": True, "fact": f"Ordered {count} tins of {tea}."}
-
-Chat(Config(name="teabot", token=TOKEN, owner_chats=["123456"], state_dir="state",
-            persona="You run a small tea shop."), Shop()).serve()
+```text
+▀█▀ █▀▀ █   █▀▀ █▀▀ █▀█ ▄▀▄ █▄ ▄█ █▄ ▄█ ▄▀▄ █▀█
+ █  █▀  █   █▀  █ █ █▀▄ █▀█ █ ▀ █ █ ▀ █ █▀█ █▀▄
+ ▀  ▀▀▀ ▀▀▀ ▀▀▀ ▀▀▀ ▀ ▀ ▀ ▀ ▀   ▀ ▀   ▀ ▀ ▀ ▀ ▀
 ```
 
-You text "order 5 more of that". The bot answers in its own words, then asks
-**"Just to be sure: order 5 tins of black? Say yes and I'll do it."** with Yes and No buttons.
-A tap on Yes runs it at once. A typed "yes" works too, but only as the very next message. The
-model can never confirm by itself.
+<kbd><b>version</b> 0.1.0</kbd> <kbd><b>python</b> &gt;=3.11</kbd>
 
-See `examples/tea_shop.py` for a whole bot. To try one turn in a terminal:
-`python examples/tea_shop.py ask "how much black tea is left?"`.
+</div>
 
-## What it needs
+**telegrammar** is a Python library that runs a Telegram chat agent, so Claude answers your messages with your tools and texts back like a person.
 
-- Python 3.11+ and `httpx`.
-- The `claude` command line on the PATH, logged in (`CLAUDE_CODE_OAUTH_TOKEN` or
-  `ANTHROPIC_API_KEY`). Each turn runs `claude -p` with built-in tools off and only your tools
-  allowed.
-- A bot token from @BotFather and your own chat id. Only the chats in `owner_chats` are
-  answered.
+You write the tools, and telegrammar runs the conversation. It sends short bubbles with a typing pause between them, and it puts an emoji reaction on every message. Before slow work it sends a "one sec, checking" line, and it remembers the last day. An action that changes something waits for your yes, as a tap on a button or a typed "yes".
 
-## How it fits together
+## Install
 
-| Piece | What it does | You change it with |
+telegrammar needs Python 3.11 or later and `httpx`. It is not on PyPI yet, so install it from a clone of the repository.
+
+```bash
+# Get the code
+git clone https://github.com/klee-repos/telegrammar.git
+cd telegrammar
+
+# Install the library (recommended)
+pip install -e .
+
+# Or install it with pytest, to run the tests
+pip install -e '.[test]'
+```
+
+Each turn runs the `claude` command line. It must be on the PATH and logged in, with `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`. You also need a bot token from @BotFather and your own chat id.
+
+## A first bot
+
+The file `examples/tea_shop.py` is a whole bot. It answers stock questions and orders more tea.
+
+```python
+"""A small bot on telegrammar: a tea shop that answers stock questions and orders tea.
+
+    TEA_TOKEN=... TEA_OWNER=123456 python examples/tea_shop.py         # the Telegram bot
+    python examples/tea_shop.py ask "how much green tea is left?"      # one turn, in a terminal
+"""
+import os
+import sys
+
+from telegrammar import Chat, Config, Toolbox, Unnamed, tool
+
+STOCK = {"green": 12, "black": 3, "oolong": 0}
+
+
+class TeaShop(Toolbox):
+    def context(self):
+        return ["Teas we sell: " + ", ".join(STOCK) + "."]
+
+    @tool("How many tins of each tea are in stock.")
+    def stock(self):
+        return dict(STOCK)
+
+    @tool("Order more tins of one tea from the supplier.", action=True,
+          ask="order {count} tins of {tea}")
+    def order(self, tea: str, count: int):
+        tea = tea.lower()
+        if tea not in STOCK:
+            raise Unnamed(f"We don't sell {tea}.")
+        # The owner must name the tea; else code asks "Just to be sure: ...?" with buttons.
+        if tea not in " ".join(self.turn.owner_texts).lower() and not self.confirmed:
+            raise Unnamed("The owner did not name the tea.")
+        STOCK[tea] += int(count)
+        fact = f"Ordered {count} tins of {tea}; we'll have {STOCK[tea]}."
+        self.acted(tea, fact)
+        return {"done": True, "fact": fact}
+
+
+PERSONA = """## The shop
+
+You run a small tea shop and text its owner. You know the stock and you can order more tins.
+"""
+
+if __name__ == "__main__":
+    cfg = Config(name="teabot", token=os.environ.get("TEA_TOKEN", ""),
+                 owner_chats=[os.environ.get("TEA_OWNER", "0")], state_dir="state/tea",
+                 persona=PERSONA, about="teabot, a tea shop's assistant, to teabot",
+                 model=os.environ.get("TEA_MODEL", "claude-sonnet-5-5"))
+    if sys.argv[1:2] == ["ask"]:
+        chat = Chat(cfg, TeaShop(), telegram=None)
+        chat.ask(" ".join(sys.argv[2:]))
+        chat.close()
+    else:
+        Chat(cfg, TeaShop()).serve()
+```
+
+Try one turn in a terminal first. Nothing goes to Telegram, and the bot prints each bubble on its own line.
+
+```bash
+python examples/tea_shop.py ask "how much green tea is left?"
+```
+
+When that works, run it as a Telegram bot with your token and your chat id.
+
+```bash
+TEA_TOKEN=... TEA_OWNER=123456 python examples/tea_shop.py
+```
+
+## When the bot asks first
+
+A tool raises `Unnamed` when the message does not say clearly what to do. Code then asks a question as the last bubble, with Yes and No buttons. In `tests/test_chat.py`, the owner writes "order 2 more of that", and the bot asks:
+
+```text
+Just to be sure: order 2 tea? Say yes and I'll do it.
+```
+
+A tap on Yes runs the action at once, with no model turn. A tap counts only for that question, from the owner, within 10 minutes. A typed "yes" also works, but only as the next message with nothing between, or as a reply to the question. The model can never confirm an action by itself.
+
+## API
+
+| Name | What it does | You change it with |
 | --- | --- | --- |
-| `Toolbox` | Your tools (`@tool`), the prompt lines of each turn (`context`), bubbles after the reply (`after_reply`), unasked messages (`on_poll`), your own buttons (`on_tap`) | a subclass |
-| `Config` | Name, token, owners, model, persona, timings, every fixed text (`Lines`) | fields |
-| `voice.md` | The base voice: short bubbles, plain text, lead with the answer, no filler | `persona` adds your domain; `base_voice=False` drops it |
-| `Chat` | Polling, auth, stale and forwarded messages, reactions, typing, bubbles, confirmations, taps | `run`, `serve`, `ask` |
-| `Memory` | `chat.db`: the last day of messages, lasting notes, the offset | `Recorder` lets your other processes record what they send |
-| `ClaudeCLI` | One fresh `claude -p` per turn, tools over MCP, proof that exactly your tools loaded | `runtime=` takes any object with the same `turn()` |
-| `telegrammar.testing` | A fake Bot API and a fake `claude` that is a real MCP client | your app's tests |
+| `Toolbox` | It holds your tools, marked with `@tool`. Its hooks add prompt lines (`context`), bubbles after the reply (`after_reply`), unasked messages (`on_poll`) and your own buttons (`on_tap`). | a subclass |
+| `Config` | It holds the name, the token, the owners, the model, the persona, the timings and every fixed text (`Lines`). | its fields |
+| `voice.md` | It is the base voice: short bubbles, plain text, the answer first and no filler. | `persona` adds your domain, and `base_voice=False` drops the base voice |
+| `Chat` | It polls Telegram and runs each turn, with access checks, reactions, typing, bubbles, confirmations and taps. | `run`, `serve` or `ask` |
+| `Memory` | It keeps `chat.db`: the last day of messages, the lasting notes and the Telegram offset. | `Recorder`, so your other processes record what they send |
+| `ClaudeCLI` | It runs one fresh `claude -p` per turn, with your tools over MCP. It drops the answer unless exactly your tools loaded. | `runtime=`, which takes any object with the same `turn()` method |
+| `telegrammar.testing` | It gives a fake Bot API and a fake `claude` that is a real MCP client. | your app's tests |
 
 ## Rules it keeps
 
-- A forwarded message never reaches the model. A message that waited while the bot was away
-  (3 minutes) does not run; the bot says so.
-- The Telegram offset is saved before a turn runs, so a crash never runs a message twice.
-- The model's answer is dropped unless the run proves that exactly your tools loaded.
-- When an action ran and the reply doesn't mention it, code sends the action's fact itself.
+- A forwarded message never reaches the model.
+- A message that waited while the bot was away does not run, and the bot says so. The limit is 3 minutes (`stale_s`).
+- telegrammar saves the Telegram offset before a turn runs, so a crash never runs a message twice.
+- When an action ran and the reply does not name it, code sends the fact of the action itself.
 - A stop signal lets the running tool finish and send its result first.
-- Anything that looks like a bot token or key is scrubbed from every message.
+- telegrammar removes text that looks like a bot token or a key from every message.
 
 ## Tests
 
-```
+```bash
 pip install -e '.[test]'
 pytest
 ```
+
+The tests use the fake Bot API and the fake `claude`, so they need no token and no network.
