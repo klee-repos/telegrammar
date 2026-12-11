@@ -329,6 +329,7 @@ def test_an_app_tap_during_a_turn_runs_at_once(env):
     assert "Done." not in tg.texts()        # the tap ran while the turn still ran
     assert wait_for(lambda: "Done." in tg.texts())
     assert len(tools.taps) == 1 and tools.taps[0][3] == tg.chat_id
+    assert tools.taps[0][2] is False        # a tap in a turn is not stale (F4)
     chat.stop.set()
     th.join(timeout=30)
 
@@ -615,3 +616,214 @@ def test_a_second_serve_keeps_the_first_pid(tmp_path):
     assert lock.read_text().strip() == str(first.pid)
     first.kill()
     first.wait()
+
+
+# ---------------------------------------------------------------------- R2 regressions
+def test_stop_closes_an_open_question(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new()
+    set_plan({"match": "more", "calls": [{"tool": "order", "args": {"item": "oolong", "count": 2}}],
+              "say": "Sure."})
+    tg.push("get me more")
+    step(chat)
+    q = chat.cfg.lines.confirm.format(what="order 2 oolong")
+    yes = tg.buttons(q)[0][0]["callback_data"]
+    tg.push("/stop")
+    step(chat)
+    assert tg.texts()[-1] == chat.cfg.lines.tap_cancelled
+    tg.tap(tg.sent_id(q), yes)
+    step(chat)
+    assert tools.orders == []
+    assert tg.tap_answers[-1]["text"] == chat.cfg.lines.tap_expired
+
+
+def test_stop_in_the_turn_that_asks_sends_no_question(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new()
+    set_plan({"match": "more", "calls": [{"tool": "order", "args": {"item": "oolong", "count": 2},
+                                          "sleep_after": 4}], "say": "Sure."})
+    th = background(chat)
+    tg.push("get me more")
+    assert wait_for(lambda: len(runs()) == 1)
+    time.sleep(0.8)
+    tg.push("/stop")
+    assert wait_for(lambda: chat.cfg.lines.stop_done in tg.texts())
+    time.sleep(1.0)
+    q = chat.cfg.lines.confirm.format(what="order 2 oolong")
+    assert q not in tg.texts()
+    pa = tools.pending_action
+    assert pa is None or not pa.open
+    chat.stop.set()
+    th.join(timeout=30)
+
+
+def test_stop_after_the_runtime_returns_says_stop_late(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new()
+    set_plan({"match": "hi", "say": "Done."})
+    orig = chat.runtime.turn
+
+    def slow(*a, **k):
+        res = orig(*a, **k)
+        time.sleep(3)
+        return res
+    chat.runtime.turn = slow
+    th = background(chat)
+    tg.push("hi")
+    assert wait_for(lambda: len(runs()) == 1)
+    time.sleep(1.0)
+    tg.push("/stop")
+    assert wait_for(lambda: chat.cfg.lines.stop_late in tg.texts(), timeout=20)
+    texts = tg.texts()
+    assert "Done." in texts and texts.count(chat.cfg.lines.stop_late) == 1
+    assert chat.cfg.lines.stop_done not in texts
+    chat.stop.set()
+    th.join(timeout=30)
+
+
+def test_a_tap_deep_in_a_long_turn_is_fresh(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new(taps_during_turn=True)
+    chat.cfg.tap_stale_s = 1.0
+    chat.send_off(tg.chat_id, "A card.", buttons=[[{"text": "Go", "callback_data": "app:go"}]])
+    card = tg.sent_id("A card.")
+    set_plan({"match": "slow", "calls": [{"tool": "stock", "args": {"item": "tea"},
+                                          "sleep_after": 4}], "say": "Done."})
+    th = background(chat)
+    tg.push("slow one")
+    assert wait_for(lambda: len(runs()) == 1)
+    time.sleep(2.5)
+    tg.tap(card, "app:go")
+    assert wait_for(lambda: tools.taps, timeout=10)
+    assert tools.taps[0][2] is False
+    chat.stop.set()
+    th.join(timeout=30)
+
+
+def test_a_late_peek_does_not_run_a_tap_twice(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new(taps_during_turn=True)
+    chat.send_off(tg.chat_id, "A card.", buttons=[[{"text": "Go", "callback_data": "app:go"}]])
+    card = tg.sent_id("A card.")
+    real_peek = chat.tg.peek
+    hold = {"on": False}
+
+    def slow_peek(offset):
+        ups = real_peek(offset)
+        if hold["on"] and ups:
+            time.sleep(9)            # past the 6 s join: the turn has ended
+        return ups
+    chat.tg.peek = slow_peek
+    set_plan({"match": "slow", "calls": [{"tool": "stock", "args": {"item": "tea"},
+                                          "sleep_after": 1}], "say": "Done."})
+    th = background(chat)
+    tg.push("slow one")
+    assert wait_for(lambda: len(runs()) == 1)
+    hold["on"] = True
+    tg.tap(card, "app:go")
+    time.sleep(14)
+    assert len(tools.taps) == 1
+    chat.stop.set()
+    th.join(timeout=30)
+
+
+def test_a_tap_taken_during_a_turn_does_not_run_after_a_restart(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new(taps_during_turn=True)
+    tools.tap_sleep = 3.0
+    chat.send_off(tg.chat_id, "A card.", buttons=[[{"text": "Go", "callback_data": "app:go"}]])
+    card = tg.sent_id("A card.")
+    set_plan({"match": "slow", "calls": [{"tool": "stock", "args": {"item": "tea"},
+                                          "sleep_after": 6}], "say": "Done."})
+    th = background(chat)
+    tg.push("slow one")
+    assert wait_for(lambda: len(runs()) == 1)
+    tg.tap(card, "app:go")
+    time.sleep(1.0)
+    chat.stop.set()                         # SIGTERM while the tap runs
+    th.join(timeout=30)
+    chat.close()
+    assert len(tools.taps) == 1             # close waited for it
+    chat2, tools2 = new(taps_during_turn=True)
+    chat2._start_step()
+    step(chat2)
+    assert tools2.taps == []
+
+
+def test_a_bring_up_turn_counts_as_busy(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new(stale_s=2)
+    tools.bring = NextTurn("Something.")
+    orig = chat.runtime.turn
+
+    def turn(*a, **k):
+        if tools.turn.proactive:
+            tg.push("are you there?")
+            time.sleep(3)
+        return orig(*a, **k)
+    chat.runtime.turn = turn
+    off, busy, _ = chat.poll_once(chat._load_offset(), 0.0)
+    assert busy >= 3
+    chat.poll_once(off, busy)
+    assert chat.cfg.lines.stale not in tg.texts()
+    assert sum("are you there" in r["owner"] for r in runs()) == 1
+
+
+def test_sigterm_after_a_tool_sends_cut_off_and_does_not_replay(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new(intake="at_least_once")
+    set_plan({"match": "order", "calls": [{"tool": "order", "args": {"item": "tea", "count": 2},
+                                           "sleep_after": 6}], "say": "Late."})
+    tg.push("order 2 tea")
+
+    def stop_after_tool():
+        end = time.time() + 20
+        while time.time() < end and not tools.orders:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        chat.stop.set()
+    threading.Thread(target=stop_after_tool, daemon=True).start()
+    step(chat)
+    assert tools.orders == [("tea", 2)]
+    assert tg.texts() == [chat.cfg.lines.cut_off, "Ordered 2 tea."]
+    assert chat.memory.intake_rows("queued") == []
+    chat.close()
+    chat2, tools2 = new(intake="at_least_once")
+    set_plan({"match": "order", "calls": [{"tool": "order", "args": {"item": "tea", "count": 2}}],
+              "say": "Ordered."})
+    chat2._start_step()
+    step(chat2)
+    assert len(runs()) == 1 and tools2.orders == []
+
+
+def test_a_redelivered_stored_text_gets_no_stale_line(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new(intake="at_least_once", stale_s=1)
+    tg.push("hello")
+    with tg.lock:
+        msg = dict(tg.updates[-1]["message"])
+    step(chat)
+    msg["date"] = int(time.time()) - 300     # an old copy, as after a lost offset
+    tg.push_raw({"message": msg})
+    step(chat)
+    assert chat.cfg.lines.stale not in tg.texts()
+    assert [r for r in chat.memory.recent(0) if r["source"] == "stale"] == []
+
+
+def test_an_expired_received_row_never_reaches_on_message(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new(intake="at_least_once", backlog_s=600)
+    old = chat.memory.intake_add(tg.chat_id, 901, "approve card", None, None, time.time())
+    chat.memory._db().execute("UPDATE intake SET time_ms=? WHERE id=?",
+                              (int((time.time() - 7200) * 1000), old))
+    young = chat.memory.intake_add(tg.chat_id, 902, "approve card", None, None, time.time())
+    chat._start_step()
+    assert tools.seen == [("approve card", False)]
+    assert tg.texts().count(chat.cfg.lines.stale) == 1
+    assert young is not None
+
+
+def test_tap_stale_must_exceed_the_poll():
+    with pytest.raises(ValueError, match="tap_stale_s"):
+        Config(name="x", token="t", owner_chats=["1"], state_dir="/tmp/x", poll_s=20,
+               tap_stale_s=25)

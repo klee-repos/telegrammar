@@ -50,6 +50,7 @@ FORWARD_KEYS = ("forward_origin", "forward_date", "forward_from", "forward_from_
                 "forward_sender_name", "via_bot")
 OFFSET_KEY = "telegram_offset"
 POLL_TIME_KEY = "telegram_last_poll"
+HANDLED_KEY = "telegram_handled_ids"
 TAP_PREFIX = "tg:"
 
 
@@ -135,6 +136,7 @@ class Config:
     tap_stale_s: float = 60.0         # a tap after this long with no good poll is stale
     intake: str = "at_most_once"      # or "at_least_once"
     backlog_s: float = 3600.0         # at_least_once: a stored text older than this does not run
+    close_wait_s: float = 60.0        # close() waits this long for a running tap or side text
     show_message_ids: bool = False    # owner texts in the prompt carry [message_id N]
 
     def __post_init__(self) -> None:
@@ -147,6 +149,9 @@ class Config:
                              f"{self.intake!r}")
         if not self.poll_s > 0:
             raise ValueError(f"Config.poll_s must be above 0, got {self.poll_s!r}")
+        if self.tap_stale_s <= self.poll_s + 10:
+            raise ValueError(f"Config.tap_stale_s must be above poll_s + 10, got "
+                             f"{self.tap_stale_s!r} with poll_s {self.poll_s!r}")
         self.stop_words = tuple(w.lower() for w in self.stop_words)
         for w in self.stop_words:
             if not w.startswith("/"):
@@ -599,6 +604,13 @@ class Chat:
                 self.say(inc.chat_id, p)
             if late_stop and not failed:
                 self.say(inc.chat_id, self.cfg.lines.stop_late, kind="fixed")
+            if late_stop:
+                # The owner said stop in this turn: ask no question, and close an open one.
+                pa = self.tools.pending_action
+                if pa is not None and pa.open:
+                    pa.open = False
+                    self.clear_buttons(self.cfg.lines.tapped_no)
+                t.confirm = None
             self.after_reply(inc.chat_id, failed)
             if not proactive:
                 self.tools.last_owner_turn_end = self.wall()
@@ -795,6 +807,14 @@ class Chat:
                     m.reply(self.help_text())
                     return True
                 if "/" + name in self.cfg.stop_words:
+                    pa = self.tools.pending_action
+                    if pa is not None and pa.open:
+                        # The 0.1 rule: a stop closes an open question, so a later Yes does nothing.
+                        pa.open = False
+                        self.clear_buttons(self.cfg.lines.tapped_no)
+                        rec["command"] = "stop_question"
+                        m.reply(self.cfg.lines.tap_cancelled)
+                        return True
                     rec["command"] = "stop_idle"
                     m.reply(self.cfg.lines.stop_idle)
                     return True
@@ -833,10 +853,22 @@ class Chat:
         if consumed:
             self._owner_rows.pop((cid, int(mid)), None) if mid is not None else None
             if uid is not None:
-                self._handled.add(uid)
+                with self._state:
+                    self._mark_handled(uid)
         elif uid is not None:
-            self._premsg.add(uid)
+            with self._state:
+                self._premsg.add(uid)
         return consumed
+
+    def _mark_handled(self, uid: int) -> None:
+        """Record an update id that the side path took, so a restart does not run it again."""
+        self._handled.add(uid)
+        if self.live:
+            try:
+                self.memory.kv_set(HANDLED_KEY, json.dumps(sorted(self._handled)))
+            except Exception as exc:  # noqa: BLE001
+                trace.emit("chat.handled_save_failed", severity="WARNING",
+                           error=f"{type(exc).__name__}: {exc}")
 
     # ------------------------------------------------------------------ the side worker
     def _side_put(self, item: tuple[str, Any]) -> None:
@@ -921,9 +953,13 @@ class Chat:
                     cq = u["callback_query"]
                     if self.cfg.taps_during_turn and tap_authorised(cq, chats) and \
                             not str(cq.get("data") or "").startswith(TAP_PREFIX):
-                        self._peeked.add(uid)
-                        self._handled.add(uid)
-                        self._side_put(("tap", (cq, stale)))
+                        with self._state:
+                            if not (self._running and self._turn_no == turn_no) or \
+                                    uid in self._peeked or uid in self._handled:
+                                continue    # the loop runs it after the turn
+                            self._peeked.add(uid)
+                            self._mark_handled(uid)
+                            self._side_put(("tap", (cq, stale)))
                     continue
                 msg = u.get("message")
                 if not authorised(msg, chats) or any(k in msg for k in FORWARD_KEYS):
@@ -938,16 +974,22 @@ class Chat:
                         self._stop_taken = turn_no
                         self._owner_stop.set()
                         self._peeked.add(uid)
-                        self._handled.add(uid)
+                        self._mark_handled(uid)
                     if self.live:
                         self.memory.owner(text.strip(), msg.get("message_id"),
                                           str(msg["chat"]["id"]))
                     trace.emit("chat.stop_word", severity="NOTICE", text=text.strip(),
                                message_id=msg.get("message_id"))
                     continue
-                self._peeked.add(uid)
+                with self._state:
+                    if not (self._running and self._turn_no == turn_no) or \
+                            uid in self._peeked or uid in self._handled:
+                        continue            # the loop reads it after the turn
+                    self._peeked.add(uid)
+                    if self.cfg.messages_during_turn:
+                        self._side_put(("msg", (msg, uid)))
                 if self.cfg.messages_during_turn:
-                    self._side_put(("msg", (msg, uid)))
+                    pass
                 elif self.reactor is not None:
                     self.reactor.start(str(msg["chat"]["id"]), msg.get("message_id"), text,
                                        self._last_bubble)
@@ -993,6 +1035,12 @@ class Chat:
             text = msg.get("text")
             if not isinstance(text, str) or not text.strip():
                 self.send_off(cid, self.cfg.lines.not_text, kind="fixed")
+                continue
+            mid = msg.get("message_id")
+            if self.cfg.intake == "at_least_once" and self.live and mid is not None and \
+                    self.memory.intake_seen(cid, mid):
+                # The stored row runs it, or it already ran: no stale line, no second on_message.
+                trace.emit("chat.intake_redelivered", severity="NOTICE", message_id=mid)
                 continue
             if is_stale(msg.get("date"), received_s, busy_s, self.cfg.stale_s):
                 trace.emit("chat.stale", severity="NOTICE", text=text, date=msg.get("date"),
@@ -1119,8 +1167,12 @@ class Chat:
             # at_least_once, the stored rows run it once more.
             self._save_offset(offset)
             self._offset = offset
-            self._handled = {u for u in self._handled if u >= offset}
-            self._peeked = {u for u in self._peeked if u >= offset}
+            with self._state:
+                self._handled = {u for u in self._handled if u >= offset}
+                self._peeked = {u for u in self._peeked if u >= offset}
+                handled = sorted(self._handled)
+            if self.live:
+                self.memory.kv_set(HANDLED_KEY, json.dumps(handled))
             for cq in taps:
                 try:
                     self.tap(cq, stale=stale_taps)
@@ -1169,28 +1221,33 @@ class Chat:
                 self._run_turn(inc)
         self._turns_pending = False
         if not ran and not self.stop.is_set():
-            self._bring_up()
+            ran = self._bring_up()
         if self.tools.restart_requested:
             trace.emit("chat.restart_self", severity="NOTICE")
             self.stop.set()
+        # The loop was alive to here: a tap in the next poll is not "offline". Memory only; the
+        # kv save and a TelegramError (which raises before this line) keep the offline cases.
+        self._last_poll = self.wall()
         return offset, (time.monotonic() - t0) if (updates or ran) else 0.0, True
 
-    def _bring_up(self) -> None:
-        """No owner text waits: the app may start a turn of its own."""
+    def _bring_up(self) -> bool:
+        """No owner text waits: the app may start a turn of its own. Returns True when a turn
+        ran, so the poll counts its time as busy."""
         try:
             nt = self.tools.next_turn()
         except Exception as exc:  # noqa: BLE001
             trace.emit("chat.next_turn_failed", severity="WARNING",
                        error=f"{type(exc).__name__}: {exc}")
-            return
+            return False
         if nt is None or not self.cfg.owner_chats:
-            return
+            return False
         self.side_drain()
         try:
             self.turn(Incoming(self.cfg.owner_chats[0], []), bring_up=nt)
         except Exception as exc:  # noqa: BLE001
             trace.emit("chat.error", severity="ERROR", error=f"{type(exc).__name__}: {exc}",
                        traceback=traceback.format_exc()[-6000:])
+        return True
 
     def _load_offset(self) -> int | None:
         if self.cfg.offset_load is not None:
@@ -1228,14 +1285,25 @@ class Chat:
             trace.emit("chat.poll_time_failed", severity="WARNING",
                        error=f"{type(exc).__name__}: {exc}")
             self._last_poll = None
+        raw = self.memory.kv_get(HANDLED_KEY) if self.live else None
+        self._handled = set(json.loads(raw)) if raw else set()
         if self.cfg.intake == "at_least_once":
             self._resume_intake()
 
     def _resume_intake(self) -> None:
-        """at_least_once, at start: a `dispatched` row (on_message ran, then a crash) becomes
-        `queued` without a second on_message; a `received` row runs the pre-turn steps; a row
-        older than backlog_s does not run."""
+        """at_least_once, at start: a row older than backlog_s does not run and never reaches
+        on_message; its chat gets the stale line once. Then a `dispatched` row (on_message ran,
+        then a crash) becomes `queued` without a second on_message, and a `received` row runs
+        the pre-turn steps."""
         cutoff = (self.wall() - self.cfg.backlog_s) * 1000
+        expired: set[str] = set()
+        for status in ("dispatched", "received", "queued"):
+            for r in self.memory.intake_rows(status):
+                if r["time_ms"] < cutoff:
+                    trace.emit("chat.intake_expired", severity="NOTICE", row=r["id"],
+                               was=status, text=r["text"])
+                    self.memory.intake_set([r["id"]], "answered")
+                    expired.add(str(r["chat_id"]))
         for r in self.memory.intake_rows("dispatched"):
             trace.emit("chat.intake_resumed", severity="NOTICE", row=r["id"], was="dispatched")
             self.memory.intake_set([r["id"]], "queued")
@@ -1245,11 +1313,8 @@ class Chat:
             m = self._message(r["chat_id"], r["tg_id"], r["text"], r["reply_to_id"],
                               r["date_s"], during_turn=False)
             self.memory.intake_set([r["id"]], "answered" if self.pre_turn(m) else "queued")
-        for r in self.memory.intake_rows("queued"):
-            if r["time_ms"] < cutoff:
-                trace.emit("chat.intake_expired", severity="NOTICE", row=r["id"],
-                           text=r["text"])
-                self.memory.intake_set([r["id"]], "answered")
+        for cid in sorted(expired):
+            self.send_off(cid, self.cfg.lines.stale, kind="fixed")
         self.memory.intake_prune()
 
     def run(self) -> None:
@@ -1326,6 +1391,18 @@ class Chat:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        # A tap or text on the side worker ends before the app closes its tools.
+        deadline = time.monotonic() + self.cfg.close_wait_s
+        with self._side_cv:
+            while self._side_n > 0 and time.monotonic() < deadline:
+                self._side_cv.wait(min(1.0, max(0.0, deadline - time.monotonic())))
+        self._side_q.put(None)
+        th = self._side_thread
+        if th is not None:
+            th.join(max(0.0, deadline - time.monotonic()))
+            if th.is_alive():
+                trace.emit("chat.close_side_timeout", severity="WARNING",
+                           wait_s=self.cfg.close_wait_s)
         texts = None
         try:
             texts = self.tools.close()
@@ -1334,7 +1411,6 @@ class Chat:
                        error=f"{type(exc).__name__}: {exc}")
         for text in texts or []:
             self.notify(text)
-        self._side_q.put(None)
         self.server.close()
         self.memory.close()
         if self.tg is not None:

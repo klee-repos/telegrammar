@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Mutation proofs: each mutant breaks one rule in a copy of the package; the named tests must
-then fail. A mutant whose target text is missing stops with "mutant target missing", so a
-refactor can never turn a proof into a silent pass.
+then fail. A mutant whose target text is missing stops with "mutant target missing". First,
+the named tests run once without a mutant and must pass. A mutant run counts only when pytest
+exits 1 (tests failed); exit 2, 4 or 5 is a FAIL.
 
     python3 tests/run_mutants.py
 """
@@ -33,8 +34,11 @@ MUTANTS = {
     "stop-word-ignored": ("chat.py", 'return c is not None and "/" + c[0] in self.cfg.stop_words',
                           "return False",
                           ["tests/test_v02.py::test_stop_during_a_turn_with_reactions_off"]),
-    "redelivery-runs": ("chat.py", "                    if row is None:\n                        continue      # stored before",
-                        "                    if False:\n                        continue      # stored before",
+    # Both guards against a re-delivery go: the one in sort() and the one after intake_add.
+    "redelivery-runs": ("chat.py", ("                    if row is None:\n                        continue      # stored before",
+                                    "                    self.memory.intake_seen(cid, mid):"),
+                        ("                    if False:\n                        continue      # stored before",
+                         "                    False:"),
                         ["tests/test_v02.py::test_at_least_once_drops_a_redelivered_update"]),
     "tap-never-stale": ("chat.py", "stale = prev is None or now - prev > self.cfg.tap_stale_s",
                         "stale = False",
@@ -49,6 +53,25 @@ MUTANTS = {
     "dispatched-reruns": ("chat.py", "            self.memory.intake_set([r[\"id\"]], \"queued\")\n        for r in self.memory.intake_rows(\"received\"):",
                           "            self.memory.intake_set([r[\"id\"]], \"received\")\n        for r in self.memory.intake_rows(\"received\"):",
                           ["tests/test_v02.py::test_a_dispatched_row_at_start_runs_once_with_no_second_on_message"]),
+    "sigterm-acted-replays": ("chat.py", 'elif exc.kind == "stopped" and not acted and \\\n',
+                              'elif exc.kind == "stopped" and \\\n',
+                              ["tests/test_v02.py::test_sigterm_after_a_tool_sends_cut_off_and_does_not_replay"]),
+    "stop-keeps-question": ("chat.py", "                    if pa is not None and pa.open:\n                        # The 0.1 rule",
+                            "                    if False:\n                        # The 0.1 rule",
+                            ["tests/test_v02.py::test_stop_closes_an_open_question"]),
+    "no-stop-late": ("chat.py", "            if late_stop and not failed:\n", "            if False:\n",
+                     ["tests/test_v02.py::test_stop_after_the_runtime_returns_says_stop_late"]),
+    "peek-taps-always-stale": ("chat.py", "stale = self._good_poll()\n            for u in ups:",
+                               "stale = True\n            for u in ups:",
+                               ["tests/test_v02.py::test_a_tap_deep_in_a_long_turn_is_fresh"]),
+    "late-peek-runs-tap": ("chat.py", "                            if not (self._running and self._turn_no == turn_no) or \\\n                                    uid in self._peeked",
+                           "                            if False or \\\n                                    uid in self._peeked",
+                           ["tests/test_v02.py::test_a_late_peek_does_not_run_a_tap_twice"]),
+    "bring-up-not-busy": ("chat.py", "            ran = self._bring_up()", "            self._bring_up()",
+                          ["tests/test_v02.py::test_a_bring_up_turn_counts_as_busy"]),
+    "expired-reaches-on-message": ("chat.py", "                if r[\"time_ms\"] < cutoff:\n                    trace.emit(\"chat.intake_expired\"",
+                                   "                if False:\n                    trace.emit(\"chat.intake_expired\"",
+                                   ["tests/test_v02.py::test_an_expired_received_row_never_reaches_on_message"]),
 }
 
 
@@ -60,10 +83,13 @@ def run(name: str, file: str, old: str, new: str, tests: list[str]) -> bool:
         shutil.copytree(ROOT / "tests", Path(tmp) / "tests", ignore=ign)
         shutil.copy(ROOT / "pyproject.toml", tmp)
         src = (dst / file).read_text()
-        if src.count(old) != 1:
-            print(f"FAIL {name}: mutant target missing: telegrammar/{file}")
-            return False
-        (dst / file).write_text(src.replace(old, new))
+        olds, news = (old, new) if isinstance(old, tuple) else ((old,), (new,))
+        for o, n in zip(olds, news):
+            if src.count(o) != 1:
+                print(f"FAIL {name}: mutant target missing: telegrammar/{file}")
+                return False
+            src = src.replace(o, n)
+        (dst / file).write_text(src)
         env = {**os.environ, "PYTHONPATH": tmp}
         probe = subprocess.run([sys.executable, "-c", "import telegrammar; print(telegrammar.__file__)"],
                                cwd=tmp, env=env, capture_output=True, text=True).stdout.strip()
@@ -72,13 +98,26 @@ def run(name: str, file: str, old: str, new: str, tests: list[str]) -> bool:
             return False
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
                             *tests], cwd=tmp, env=env, capture_output=True, text=True)
-        red = r.returncode != 0
+        if r.returncode not in (0, 1):
+            print(f"FAIL {name}: pytest exit {r.returncode} is not a test failure "
+                  f"(4 = unknown test id, 2 = collection error or interrupt, 5 = no tests)")
+            return False
+        red = r.returncode == 1
         print(f"{'PASS' if red else 'FAIL'} {name}: the tests "
               f"{'fail with the mutant' if red else 'still pass with the mutant'}")
         return red
 
 
 def main() -> int:
+    # Baseline: every named test passes without a mutant, so a red mutant run means the mutant.
+    ids = sorted({t for (_f, _o, _n, tests) in MUTANTS.values() for t in tests})
+    base = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *ids],
+                          cwd=ROOT, capture_output=True, text=True)
+    if base.returncode != 0:
+        print(f"FAIL baseline: the named tests do not pass without a mutant "
+              f"(pytest exit {base.returncode})")
+        print(base.stdout[-2000:])
+        return 1
     ok = True
     for name, (file, old, new, tests) in MUTANTS.items():
         ok = run(name, file, old, new, tests) and ok
