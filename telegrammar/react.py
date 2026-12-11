@@ -102,8 +102,10 @@ class Reactor:
     def __init__(self, bot: Any, model: str, binary: str = "claude",
                  timeout_s: float = PICK_TIMEOUT_S, about: str | None = None,
                  drop_env: tuple[str, ...] = (), name: str = "bot",
-                 on_react: Callable[[str, int, str], None] | None = None) -> None:
+                 on_react: Callable[[str, int, str], None] | None = None,
+                 extra_env: dict[str, str] | None = None) -> None:
         self.bot = bot
+        self.extra_env = dict(extra_env or {})
         self.on_react = on_react
         self._send = threading.Lock()         # a claim and its send are one step
         self.prompt = prompt(about) if about else PROMPT
@@ -195,7 +197,7 @@ class Reactor:
                 # 1.6 s on a Mac), and the pick races the bot's first bubble.
                 r = subprocess.run(self.command(), input=stdin, capture_output=True, text=True,
                                    timeout=self.timeout_s, cwd=cwd,
-                                   env={**child_env(self.drop_env),
+                                   env={**child_env(self.drop_env), **self.extra_env,
                                         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"})
             if r.returncode != 0:
                 return keyword_pick(text, avoid), "keyword", f"exit {r.returncode}: " \

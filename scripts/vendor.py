@@ -68,9 +68,9 @@ def vendor(app: Path, whl: Path, version: str, hexd: str) -> None:
         if re.search(r"^telegrammar @ .*$", text, re.M):
             text = re.sub(r"^telegrammar @ .*$", line, text, flags=re.M)
         else:
-            text = re.sub(r"^-e \.\s*$", line + "\n-e .", text, count=1, flags=re.M) \
-                if re.search(r"^-e \.\s*$", text, re.M) else text.rstrip("\n") + "\n" + line + "\n"
-        lock.write_text(text)
+            text = re.sub(r"^-e \.[ \t]*$", line + "\n-e .", text, count=1, flags=re.M) \
+                if re.search(r"^-e \.[ \t]*$", text, re.M) else text.rstrip("\n") + "\n" + line + "\n"
+        lock.write_text(text if text.endswith("\n") else text + "\n")
         print(f"{app.name}: lock -> {line}")
         return
     vdir = app / "vendor"

@@ -276,7 +276,7 @@ class Chat:
         self.reactor = Reactor(self.tg, config.react_model, config.react_bin or config.claude_bin,
                                about=config.about or f"{config.name}, to {config.name}",
                                drop_env=config.drop_env, name=config.name,
-                               on_react=self._reacted) \
+                               on_react=self._reacted, extra_env=config.child_env) \
             if self.tg is not None and config.reactions else None
         self._turn_msgs: list[tuple[str, int | None]] = []
         self._turns_pending = False
@@ -363,15 +363,16 @@ class Chat:
         return ids
 
     def send_off(self, chat_id: str, text: str, kind: str = "notice", silent: bool = False,
-                 buttons: list[list[dict[str, str]]] | None = None) -> list[int | None]:
+                 buttons: list[list[dict[str, str]]] | None = None,
+                 record: bool = True) -> list[int | None]:
         """A bubble from outside the turn (any thread): it never reads or changes the turn's
-        state. Never raises."""
+        state. Never raises. `record=False`: not in chat.db (a text to someone else)."""
         if self.tg is None:
             self.printed.append(text)
             self.log(text)
             return []
         with self._send_lock:
-            rid = self.memory.begin("chat", text, chat_id)
+            rid = self.memory.begin("chat", text, chat_id) if record else None
             try:
                 ids = self.tg.send(chat_id, text, silent=silent, kind=kind, buttons=buttons)
             except Exception as exc:  # noqa: BLE001
@@ -1018,6 +1019,11 @@ class Chat:
                 if tap_authorised(cq, chats):
                     taps.append(cq)
                 else:
+                    if self.tg is not None and cq.get("id"):
+                        try:
+                            self.tg.answer_tap(str(cq["id"]))   # the spinner stops; nothing runs
+                        except Exception:  # noqa: BLE001
+                            pass
                     trace.emit("chat.ignored", severity="NOTICE", update_id=uid,
                                keys=["callback_query"])
                 continue
@@ -1073,7 +1079,8 @@ class Chat:
             self.memory.kv_set(key, int(self.wall()))
         except Exception:  # noqa: BLE001
             return
-        self.send_off(cid, self.cfg.lines.not_authorized.format(chat_id=cid), kind="fixed")
+        self.send_off(cid, self.cfg.lines.not_authorized.format(chat_id=cid), kind="fixed",
+                      record=False)
 
     def _incoming(self, items: list[tuple[dict[str, Any], int | None]]) -> list[Incoming]:
         by_chat: dict[str, Incoming] = {}

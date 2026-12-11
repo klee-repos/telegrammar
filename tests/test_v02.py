@@ -561,6 +561,8 @@ def test_a_stranger_gets_the_line_once(env):
     tg.push("hi again", chat_id="555")
     step(chat)
     assert tg.texts("555") == ["Not authorized. Your chat id is 555."] and runs() == []
+    # The line to a stranger is not in the owner's history.
+    assert all("Not authorized" not in r["text"] for r in chat.memory.recent(0))
 
 
 def test_message_ids_show_in_the_prompt(env):
@@ -827,3 +829,12 @@ def test_tap_stale_must_exceed_the_poll():
     with pytest.raises(ValueError, match="tap_stale_s"):
         Config(name="x", token="t", owner_chats=["1"], state_dir="/tmp/x", poll_s=20,
                tap_stale_s=25)
+
+
+def test_a_strangers_tap_gets_an_empty_answer(env):
+    tg, new, set_plan, step, runs, tmp = env
+    chat, tools = new()
+    chat.send_off(tg.chat_id, "A card.", buttons=[[{"text": "Go", "callback_data": "app:go"}]])
+    tg.tap(tg.sent_id("A card."), "app:go", from_id="999")
+    step(chat)
+    assert tools.taps == [] and len(tg.tap_answers) == 1
