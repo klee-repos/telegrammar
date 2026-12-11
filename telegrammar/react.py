@@ -101,8 +101,11 @@ def mem_available_mb() -> int | None:
 class Reactor:
     def __init__(self, bot: Any, model: str, binary: str = "claude",
                  timeout_s: float = PICK_TIMEOUT_S, about: str | None = None,
-                 drop_env: tuple[str, ...] = (), name: str = "bot") -> None:
+                 drop_env: tuple[str, ...] = (), name: str = "bot",
+                 on_react: Callable[[str, int, str], None] | None = None) -> None:
         self.bot = bot
+        self.on_react = on_react
+        self._send = threading.Lock()         # a claim and its send are one step
         self.prompt = prompt(about) if about else PROMPT
         self.drop_env = drop_env
         self.name = name
@@ -143,9 +146,20 @@ class Reactor:
         now. Never raises."""
         if message_id is None:
             return
-        if self._claim(str(chat_id), int(message_id)):
-            self._react(str(chat_id), int(message_id), keyword_pick(text, tuple(self._recent)),
-                        "keyword_first_bubble", 0.0, None)
+        with self._send:
+            if self._claim(str(chat_id), int(message_id)):
+                self._react(str(chat_id), int(message_id),
+                            keyword_pick(text, tuple(self._recent)),
+                            "keyword_first_bubble", 0.0, None)
+
+    def force(self, chat_id: str, message_id: int, emoji: str, source: str = "app") -> None:
+        """The app's own reaction: it always goes out, and no pick replaces it later."""
+        key = (str(chat_id), int(message_id))
+        with self._send:
+            with self._lock:
+                self._done.add(key)
+                self._started.add(key)
+            self._react(key[0], key[1], emoji, source, 0.0, None)
 
     def _claim(self, chat_id: str, message_id: int) -> bool:
         with self._lock:
@@ -213,12 +227,13 @@ class Reactor:
             emoji, source, error = keyword_pick(text), "keyword", f"{type(exc).__name__}: {exc}"
         latency = (time.monotonic() - started) * 1000
         facts = dict(getattr(self._tls, "facts", {}) or {})
-        if not self._claim(chat_id, message_id):
-            trace.emit("chat.react", message_id=message_id, pick=emoji, source=source,
-                          latency_ms=round(latency), error=error,
-                          dropped="the first bubble went out first", **facts)
-            return
-        self._react(chat_id, message_id, emoji, source, latency, error, facts)
+        with self._send:
+            if not self._claim(chat_id, message_id):
+                trace.emit("chat.react", message_id=message_id, pick=emoji, source=source,
+                           latency_ms=round(latency), error=error,
+                           dropped="the first bubble went out first", **facts)
+                return
+            self._react(chat_id, message_id, emoji, source, latency, error, facts)
 
     def _react(self, chat_id: str, message_id: int, emoji: str, source: str, latency: float,
                error: str | None, facts: dict[str, Any] | None = None) -> None:
@@ -227,6 +242,8 @@ class Reactor:
         try:
             self.bot.react(chat_id, message_id, emoji)
             self._recent.append(emoji)
+            if self.on_react is not None:
+                self.on_react(chat_id, message_id, emoji)
         except Exception as exc:  # noqa: BLE001
             rec["react_error"] = f"{type(exc).__name__}: {exc}"
         trace.emit("chat.react", severity="WARNING" if "react_error" in rec else "INFO", **rec)

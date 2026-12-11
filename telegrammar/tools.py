@@ -14,13 +14,19 @@ code decides whether it may run:
   message is a whole yes (the very next Telegram message after the question, or a reply to
   it) and the model calls the same tool with the same arguments. The model can never confirm
   on its own.
-- Every handler runs in the main thread of the chat process (see rpc.py). A handler that
-  raises `Refuse` sends its text to the model as the tool error; any other exception is an
-  error answer too, never a crash.
+- Every tool handler runs in the main thread of the chat process (see rpc.py). A handler
+  that raises `Refuse` sends its text to the model as the tool error; any other exception is
+  an error answer too, never a crash.
 
-Hooks an app may override: `context()` (prompt lines each turn), `after_reply()` (bubbles
-code sends after the model's reply), `will_speak()`, `on_poll()` (proactive bubbles),
-`on_tap()` (the app's own buttons), `key()` (an action's identity), `close()`.
+Hooks an app may override, and where they run (README, "Hooks"): `context()`,
+`after_reply()`, `will_speak()`, `on_poll()`, `on_tap()`, `on_message()`, `next_turn()`,
+`on_sent()`, `on_reaction()`, `on_error()`, `key()`, `close()`, and `@command` methods.
+`on_tap`, `on_message` and commands run on the main thread between turns. With
+`Config.taps_during_turn` or `Config.messages_during_turn`, they also run during a turn, on
+the chat's side worker thread (one item at a time; no turn starts while it works).
+
+The order for each owner text: auth, stale, dedup (at-least-once), stop words, @command,
+on_message, the library's yes, the turn.
 """
 
 from __future__ import annotations
@@ -63,14 +69,14 @@ def _plain(text: str) -> str:
     return re.sub(r"^[\s.,!]+|[\s.,!]+$", "", t)
 
 
-def yes_phrase(text: str) -> str | None:
+def yes_phrase(text: str, extra: frozenset[str] | set[str] | tuple[str, ...] = ()) -> str | None:
     """The yes-phrase when the WHOLE text is one ("Yes!", "ok do it please"), else None. A
-    question is never a yes."""
+    question is never a yes. `extra`: an app's own yes-phrases ("close it")."""
     if (text or "").strip().endswith("?"):
         return None
     t = " ".join(_plain(text).replace(",", " ").split())
     t = re.sub(r"^(please)\s+|\s+(please|thanks|thank you|thx)$", "", t).strip(" ,")
-    return t if t in YES else None
+    return t if t in YES or t in extra else None
 
 
 # ---------------------------------------------------------------------- declaring tools
@@ -150,6 +156,54 @@ def tool(description: str, *, name: str | None = None, schema: dict[str, Any] | 
     return wrap
 
 
+@dataclass
+class CommandDef:
+    name: str
+    method: str
+    help: str
+
+
+def command(name: str, help: str = "") -> Callable:  # noqa: A002 - the Telegram word
+    """Mark a Toolbox method as a slash command: `/name args` runs `method(args)` with no
+    model turn. It returns the text to send, or None."""
+    clean = name.lstrip("/").lower()
+
+    def wrap(fn: Callable) -> Callable:
+        setattr(fn, "__telegrammar_command__", CommandDef(clean, fn.__name__, help))
+        return fn
+    return wrap
+
+
+@dataclass
+class NextTurn:
+    """A turn that the app starts with no owner text (`Toolbox.next_turn`). `token` comes back
+    as `Toolbox.turn.token`, so `context()` knows the item."""
+    text: str
+    token: Any = None
+
+
+@dataclass
+class Message:
+    """An owner text, for `on_message` and commands. `reply` sends a bubble; `react` sets the
+    emoji reaction on this message (no model pick replaces it)."""
+    chat_id: str
+    message_id: int | None
+    text: str
+    reply_to_id: int | None = None
+    date: float | None = None
+    during_turn: bool = False
+    _reply: Callable[[str], Any] | None = None
+    _react: Callable[[str], Any] | None = None
+
+    def reply(self, text: str) -> None:
+        if self._reply is not None:
+            self._reply(text)
+
+    def react(self, emoji: str) -> None:
+        if self._react is not None:
+            self._react(emoji)
+
+
 # ---------------------------------------------------------------------- one turn
 @dataclass
 class Turn:
@@ -167,6 +221,11 @@ class Turn:
     after: list[str] = field(default_factory=list)          # code bubbles after the reply
     confirm: dict[str, Any] | None = None    # an action to confirm, as the last bubble
     calls: list[dict[str, Any]] = field(default_factory=list)
+    proactive: bool = False          # next_turn started it: no owner text
+    token: Any = None                # NextTurn.token
+    stopped_by_owner: bool = False   # the owner's stop word ended it
+    crashed: bool = False            # turn() raised an unexpected exception
+    model_bubbles: int = 0           # model and interim bubbles sent in this turn
 
 
 @dataclass
@@ -192,6 +251,8 @@ class Toolbox:
     # remember / forget: the owner's lasting notes, shown at the top of each turn.
     memory_tools = True
     confirm_s = CONFIRM_S
+    # An app's own whole yes-phrases, on top of the library's ("close it").
+    yes_words: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
         self.memory: Any = None           # telegrammar.memory.Memory, or None (terminal turn)
@@ -203,9 +264,19 @@ class Toolbox:
         self.question_ids: set[int] = set()   # code's own questions: a reply to one names nothing
         self.restart_requested = False        # the chat exits after this turn (a supervisor restarts it)
         self.confirmed = False                # the call that runs now was confirmed by the owner
+        # The chat sets these: a bubble to the owner from any hook and any thread; the side
+        # worker is busy; wall time of the last tap and of the end of the last owner turn.
+        self.send: Callable[[str], Any] = lambda text: None
+        self.taps_busy: Callable[[], bool] = lambda: False
+        self.last_tap_at: float | None = None
+        self.last_owner_turn_end: float | None = None
         self._defs: dict[str, ToolDef] = {}
+        self.commands: dict[str, CommandDef] = {}
         for klass in reversed(type(self).__mro__):
             for val in vars(klass).values():
+                c = getattr(val, "__telegrammar_command__", None)
+                if c is not None:
+                    self.commands[c.name] = c
                 d = getattr(val, "__telegrammar_tool__", None)
                 if d is not None:
                     if d.name in ("remember", "forget") and not self.memory_tools:
@@ -246,8 +317,37 @@ class Toolbox:
         Return True when handled."""
         return False
 
-    def close(self) -> None:
-        """The chat stops."""
+    def on_message(self, msg: Message) -> bool:
+        """An owner text, before any turn. Return True to consume it: no turn runs for it, and
+        the library's own confirmation does not read it. `msg.during_turn` is True when it
+        runs on the side worker while a turn runs."""
+        return False
+
+    def next_turn(self) -> NextTurn | None:
+        """Called when no owner text waits: a NextTurn starts a model turn with no owner text
+        (the app brings something up)."""
+        return None
+
+    def on_sent(self, chat_id: str, text: str, kind: str, message_ids: list[int | None]) -> None:
+        """After each bubble that Telegram took."""
+
+    def on_reaction(self, chat_id: str, message_id: int, emoji: str) -> None:
+        """After each reaction that Telegram took."""
+
+    def on_error(self, exc: Exception) -> str | None:
+        """A failed turn (an AgentError). A text replaces the fixed line; None keeps it."""
+        return None
+
+    def is_yes(self, text: str) -> bool:
+        return yes_phrase(text, self.yes_words) is not None
+
+    def close(self) -> list[str] | None:
+        """The chat stops. Texts returned here go to the owner before Telegram closes."""
+        return None
+
+    def run_command(self, name: str, args: str, msg: Message) -> str | None:
+        c = self.commands[name]
+        return getattr(self, c.method)(args, msg)
 
     # ------------------------------------------------------------------ the turn
     def begin_turn(self, owner_texts: list[str], msg_ids: list[int | None] | None = None,
@@ -317,7 +417,7 @@ class Toolbox:
             return False
         if pa.key != self.key(name, args) or len(t.owner_texts) != 1:
             return False
-        if not yes_phrase(t.owner_texts[0]):
+        if not self.is_yes(t.owner_texts[0]):
             return False
         mid = t.msg_ids[0] if t.msg_ids else None
         return (mid is not None and mid == pa.anchor + 1 and

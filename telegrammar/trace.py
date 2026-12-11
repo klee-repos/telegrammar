@@ -15,6 +15,8 @@ import time
 from typing import Any, Callable, Iterator
 
 Sink = Callable[[str, str, dict[str, Any]], None]
+# span(kind, severity, new_trace, fields) -> a context manager that yields the record dict.
+SpanFactory = Callable[[str, str, bool, dict[str, Any]], Any]
 
 _log = logging.getLogger("telegrammar")
 LEVELS = {"DEBUG": logging.DEBUG, "INFO": logging.INFO, "NOTICE": logging.INFO,
@@ -28,12 +30,15 @@ def _default(kind: str, severity: str, fields: dict[str, Any]) -> None:
 
 
 _sink: Sink = _default
+_span: SpanFactory | None = None
 
 
-def set_sink(fn: Sink | None) -> None:
-    """Send every record to `fn`; None restores the logging default."""
-    global _sink
+def set_sink(fn: Sink | None, span: SpanFactory | None = None) -> None:
+    """Send every record to `fn`; None restores the logging default. `span`: the app's own
+    span factory, for a trace log that groups the records of one turn (`new_trace`)."""
+    global _sink, _span
     _sink = fn or _default
+    _span = span
 
 
 def emit(kind: str, severity: str = "INFO", **fields: Any) -> None:
@@ -44,10 +49,18 @@ def emit(kind: str, severity: str = "INFO", **fields: Any) -> None:
         pass
 
 
-@contextlib.contextmanager
-def span(kind: str, severity: str = "INFO", **fields: Any) -> Iterator[dict[str, Any]]:
+def span(kind: str, severity: str = "INFO", new_trace: bool = False,
+         **fields: Any) -> Any:
     """A record for a block of work: the caller adds fields to the dict it gets; the record
-    goes out when the block ends, with its duration and any error."""
+    goes out when the block ends, with its duration and any error. `new_trace`: this block
+    starts a new trace (one turn, one tap) in an app's span factory."""
+    if _span is not None:
+        return _span(kind, severity, new_trace, dict(fields))
+    return _default_span(kind, severity, **fields)
+
+
+@contextlib.contextmanager
+def _default_span(kind: str, severity: str = "INFO", **fields: Any) -> Iterator[dict[str, Any]]:
     rec: dict[str, Any] = dict(fields)
     started = time.monotonic()
     try:

@@ -103,6 +103,27 @@ When that works, run it as a Telegram bot with your token and your chat id.
 TEA_TOKEN=... TEA_OWNER=123456 python examples/tea_shop.py
 ```
 
+## Commands, stop and topics of its own
+
+`@command` gives the owner a fixed answer with no model turn. `/help` lists the commands, and `/stop` ends a running turn. The tea shop has both:
+
+```python
+@command("stock", "tins of each tea")
+def stock_command(self, args, msg):
+    return "\n".join(f"{tea}: {n}" for tea, n in STOCK.items())
+```
+
+`next_turn` lets the bot start a turn of its own when no message waits:
+
+```python
+def next_turn(self):
+    out = [t for t, n in STOCK.items() if n == 0 and t not in self.warned]
+    if not out:
+        return None
+    self.warned.add(out[0])
+    return NextTurn(f"We have no {out[0]} left. Ask the owner if we should order some.")
+```
+
 ## When the bot asks first
 
 A tool raises `Unnamed` when the message does not say clearly what to do. Code then asks a question as the last bubble, with Yes and No buttons. In `tests/test_chat.py`, the owner writes "order 2 more of that", and the bot asks:
@@ -125,11 +146,33 @@ A tap on Yes runs the action at once, with no model turn. A tap counts only for 
 | `ClaudeCLI` | It runs one fresh `claude -p` per turn, with your tools over MCP. It drops the answer unless exactly your tools loaded. | `runtime=`, which takes any object with the same `turn()` method |
 | `telegrammar.testing` | It gives a fake Bot API and a fake `claude` that is a real MCP client. | your app's tests |
 
+### Hooks
+
+telegrammar handles each owner text in this order: access check, stale check, store (at-least-once only), stop words, `@command`, `on_message`, the library's yes, and then the turn.
+
+| Hook | Where | When it runs | Thread | Return |
+| --- | --- | --- | --- | --- |
+| `context()` | `Toolbox` | It runs at the start of each turn. | main | lines for the prompt |
+| `after_reply(send, failed)` | `Toolbox` | It runs after the reply, and after a failed turn. | main | True when it asked a question |
+| `on_poll()` | `Toolbox` | It runs after each poll. | main | texts to send |
+| `@command("name", "help")` | `Toolbox` | It runs on `/name args`, before `on_message`. | main, or side worker | a text or None |
+| `on_message(msg)` | `Toolbox` | It runs on each owner text, before a turn. | main, or side worker | True to consume the text |
+| `on_tap(data, tap)` | `Toolbox` | It runs on a tap on your own button. | main, or side worker | True when handled |
+| `next_turn()` | `Toolbox` | It runs when no owner text waits. | main | a `NextTurn`, or None |
+| `on_sent`, `on_reaction` | `Toolbox` | They run after each bubble and each reaction. | any | nothing |
+| `on_error(exc)` | `Toolbox` | It runs on a failed turn. | main | a text that replaces the fixed line |
+| `close()` | `Toolbox` | It runs when the chat stops. | main | texts to send |
+| `send(text)` | `Toolbox` | You call it from any hook, on any thread. | any | nothing |
+| `set_sink(fn, span=)` | `trace` | You call it once at start. | any | nothing |
+
+"Side worker" applies only with `taps_during_turn=True` or `messages_during_turn=True`. Then your taps and texts run at once while a turn runs, one at a time, and no turn starts until they end.
+
 ## Rules it keeps
 
 - A forwarded message never reaches the model.
 - A message that waited while the bot was away does not run, and the bot says so. The limit is 3 minutes (`stale_s`).
-- telegrammar saves the Telegram offset before a turn runs, so a crash never runs a message twice.
+- telegrammar saves the Telegram offset before a turn runs. With `intake="at_most_once"` (the default), a crash never runs a message twice. With `intake="at_least_once"`, telegrammar stores each text first, and a crash runs it once more after the restart.
+- A tap that waited while the bot was offline is stale (`tap_stale_s`). The Yes button asks the owner to tap again.
 - When an action ran and the reply does not name it, code sends the fact of the action itself.
 - A stop signal lets the running tool finish and send its result first.
 - telegrammar removes text that looks like a bot token or a key from every message.

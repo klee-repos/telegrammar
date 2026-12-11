@@ -88,7 +88,15 @@ class ClaudeCLI:
 
     def __init__(self, system_prompt: str, model: str, binary: str = "claude",
                  timeout_s: float = 180.0, effort: str | None = None,
-                 drop_env: tuple[str, ...] = ()) -> None:
+                 drop_env: tuple[str, ...] = (), builtin_tools: tuple[str, ...] = (),
+                 max_turns: int | None = None, extra_env: dict[str, str] | None = None) -> None:
+        """`builtin_tools`: built-in claude tools the model may use too ("WebSearch").
+        `max_turns`: a cap on the model's steps (`--max-turns`). `extra_env`: names added to
+        the child environment after `drop_env`."""
+        self.builtin_tools = tuple(builtin_tools)
+        self.max_turns = max_turns
+        self.extra_env = dict(extra_env or {})
+        self._max_turns_ok = True
         self.system_prompt = system_prompt
         self.model = model
         self.binary = binary
@@ -97,12 +105,16 @@ class ClaudeCLI:
         self.drop_env = drop_env
 
     def command(self, mcp_config: str, server: str) -> list[str]:
-        cmd = [self.binary, "-p", "--system-prompt", self.system_prompt, "--tools", "",
+        cmd = [self.binary, "-p", "--system-prompt", self.system_prompt,
+               "--tools", ",".join(self.builtin_tools),
                "--setting-sources", "", "--strict-mcp-config", "--mcp-config", mcp_config,
-               "--allowedTools", f"mcp__{server}", "--output-format", "stream-json", "--verbose",
+               "--allowedTools", ",".join([f"mcp__{server}", *self.builtin_tools]),
+               "--output-format", "stream-json", "--verbose",
                "--no-session-persistence", "--model", self.model]
         if self.effort:
             cmd += ["--effort", self.effort]
+        if self.max_turns and self._max_turns_ok:
+            cmd += ["--max-turns", str(int(self.max_turns))]
         return cmd
 
     def turn(self, prompt: str, server: ToolServer, serve: Callable[[Call], None],
@@ -113,7 +125,17 @@ class ClaudeCLI:
         rec: dict[str, Any] = {"model": self.model, "effort": self.effort, "prompt": prompt}
         started = time.monotonic()
         try:
-            res = self._turn(prompt, server, serve, stopping, rec, interim)
+            try:
+                res = self._turn(prompt, server, serve, stopping, rec, interim)
+            except AgentError as exc:
+                if exc.kind != "flag":
+                    raise
+                # A claude that does not know --max-turns: no tool ran (no init line), so
+                # the turn runs once more without the flag.
+                self._max_turns_ok = False
+                trace.emit("chat.max_turns_unknown", severity="WARNING", error=str(exc))
+                rec["retried_without"] = "--max-turns"
+                res = self._turn(prompt, server, serve, stopping, rec, interim)
             rec["text"] = res.text
             rec["cost_usd"] = res.cost_usd
             return res
@@ -133,7 +155,7 @@ class ClaudeCLI:
         system = cmd[cmd.index("--system-prompt") + 1]
         rec["prompt_sha256"] = hashlib.sha256(system.encode()).hexdigest()
         rec["argv"] = [("<system prompt: see prompt_sha256>" if a is system else a) for a in cmd]
-        want = server.names()
+        want = server.names() | set(self.builtin_tools)
         lines: "queue.Queue[str | None]" = queue.Queue()
         stderr_tail: list[str] = []
         server.open_turn()
@@ -153,7 +175,8 @@ class ClaudeCLI:
             try:
                 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True, cwd=cwd,
-                                        env=child_env(self.drop_env), start_new_session=True)
+                                        env={**child_env(self.drop_env), **self.extra_env},
+                                        start_new_session=True)
             except FileNotFoundError:
                 raise AgentError(f"the agent command {self.binary!r} is not installed") from None
             except OSError as exc:
@@ -260,6 +283,9 @@ class ClaudeCLI:
         rec["stderr"] = "".join(stderr_tail)[-4000:]
         rec["tool_calls"] = calls
         if not proved:
+            err = rec["stderr"]
+            if "--max-turns" in err and "unknown option" in err.lower():
+                raise AgentError(err.strip()[-300:], "flag")
             raise AgentError("the agent never showed its tool list", "tools")
         if proc.returncode != 0:
             raise AgentError(f"the agent exited {proc.returncode}: {rec['stderr'].strip()[-300:]}")

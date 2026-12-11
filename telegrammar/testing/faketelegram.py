@@ -33,6 +33,7 @@ class FakeTelegram:
         self.polls: list[dict] = []              # getUpdates bodies
         self.tap_answers: list[dict] = []        # answerCallbackQuery bodies
         self.markups: list[dict] = []            # editMessageReplyMarkup bodies
+        self.calls: list[tuple[str, dict]] = []  # getMe and setMyCommands requests
         self.tokens: set[str] = set()            # every token seen in a path
         self.updates: list[dict] = []
         self.fail: list[int] = []
@@ -91,6 +92,15 @@ class FakeTelegram:
                     with fake.lock:
                         fake.markups.append(body)
                     return self._answer(200, {"ok": True, "result": {}})
+                if method == "getMe":
+                    with fake.lock:
+                        fake.calls.append(("getMe", body))
+                    return self._answer(200, {"ok": True, "result": {
+                        "id": 4242, "is_bot": True, "username": "fake_bot"}})
+                if method == "setMyCommands":
+                    with fake.lock:
+                        fake.calls.append(("setMyCommands", body))
+                    return self._answer(200, {"ok": True, "result": True})
                 if method == "sendChatAction":
                     with fake.lock:
                         fake.actions.append(body)

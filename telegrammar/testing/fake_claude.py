@@ -19,6 +19,10 @@ code after `go` in the owner's message, and "$LAST_CODE" is the `code` of the la
 A step with "replay": FILE prints that file byte for byte in place of a run.
 With no plan step, it calls no tool and answers "Hello.".
 Every run appends {"argv", "env", "owner", "prompt"} as one line to $FAKE_CHAT_LOG.
+$FAKE_CHAT_BUILTINS (a comma list) names the built-in tools the chat must allow; they join the
+init tool list. $FAKE_CHAT_REJECT names a flag: with it in argv, the fake exits 1 with
+"error: unknown option '<flag>'", as an older claude does.
+A step with "sleep_before_result": seconds waits after its calls, before the result line.
 """
 import json
 import os
@@ -27,7 +31,9 @@ import subprocess
 import sys
 import time
 
-NEED = (("--tools", ""), ("--setting-sources", ""), ("--output-format", "stream-json"))
+BUILTINS = [b for b in os.environ.get("FAKE_CHAT_BUILTINS", "").split(",") if b]
+NEED = (("--tools", ",".join(BUILTINS)), ("--setting-sources", ""),
+        ("--output-format", "stream-json"))
 FLAGS = ("-p", "--strict-mcp-config", "--verbose", "--no-session-persistence")
 
 
@@ -82,6 +88,14 @@ def subst(args: dict, owner: str, last_code: str | None) -> dict:
 
 def main() -> int:
     argv = sys.argv[1:]
+    reject = os.environ.get("FAKE_CHAT_REJECT")
+    if reject and reject in argv:
+        log = os.environ.get("FAKE_CHAT_LOG")
+        if log:
+            with open(log, "a") as fh:
+                fh.write(json.dumps({"argv": argv, "rejected": reject}) + "\n")
+        print(f"error: unknown option '{reject}'", file=sys.stderr)
+        return 1
     for flag, value in NEED:
         if flag not in argv or argv[argv.index(flag) + 1] != value:
             print(f"fake claude: the flag {flag} {value!r} is missing", file=sys.stderr)
@@ -91,8 +105,10 @@ def main() -> int:
             print(f"fake claude: the flag {flag} is missing", file=sys.stderr)
             return 1
     allowed = argv[argv.index("--allowedTools") + 1] if "--allowedTools" in argv else ""
-    if not allowed.startswith("mcp__"):
-        print("fake claude: --allowedTools must name the app's MCP server", file=sys.stderr)
+    names = allowed.split(",")
+    if not names[0].startswith("mcp__") or sorted(names[1:]) != sorted(BUILTINS):
+        print("fake claude: --allowedTools must name the app's MCP server and exactly "
+              "FAKE_CHAT_BUILTINS", file=sys.stderr)
         return 1
     prompt = sys.stdin.read()
     owner = prompt.split("The owner's new message:\n", 1)[-1].strip()
@@ -136,7 +152,7 @@ def main() -> int:
     except Exception:  # noqa: BLE001 - as the real one: no tools, and it still answers
         status = "failed"
     extra = (step or {}).get("extra_tools") or []
-    out({"type": "system", "subtype": "init", "tools": tools + extra, "model": "fake",
+    out({"type": "system", "subtype": "init", "tools": tools + BUILTINS + extra, "model": "fake",
          "mcp_servers": [{"name": name, "status": status, "source": "dynamic"}],
          "permissionMode": "default"})
     results: list[dict] = []
@@ -183,6 +199,8 @@ def main() -> int:
     if rlog:
         with open(rlog, "a") as fh:
             fh.write(json.dumps({"owner": owner, "results": results}, default=str) + "\n")
+    if step and step.get("sleep_before_result"):
+        time.sleep(float(step["sleep_before_result"]))
     say = step["say"] if step and "say" in step else "Hello."
     out({"type": "assistant", "message": {"id": "msg_fake_final", "role": "assistant",
                                           "content": [{"type": "text", "text": say}]}})

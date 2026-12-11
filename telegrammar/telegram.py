@@ -93,17 +93,26 @@ class Telegram:
         res = self.call("getUpdates", body, self._poll)
         return res if isinstance(res, list) else []
 
-    def peek(self, offset: int | None) -> list[dict[str, Any]]:
+    def peek(self, offset: int | None) -> list[dict[str, Any]] | None:
         """The updates that wait now, with no wait and no new offset: the chat reads them for
-        real (and confirms them) after the turn. Never raises."""
+        real (and confirms them) after the turn. None when the read failed. Never raises."""
         body: dict[str, Any] = {"timeout": 0, "allowed_updates": UPDATES}
         if offset is not None:
             body["offset"] = offset
         try:
             res = self.call("getUpdates", body, self._peek)
         except TelegramError:
-            return []
+            return None
         return res if isinstance(res, list) else []
+
+    def get_me(self) -> dict[str, Any]:
+        res = self.call("getMe", {})
+        return res if isinstance(res, dict) else {}
+
+    def set_commands(self, commands: list[tuple[str, str]]) -> None:
+        """The command menu of the bot: (name, description) pairs."""
+        self.call("setMyCommands", {"commands": [
+            {"command": n[:32], "description": (d or n)[:256]} for n, d in commands]})
 
     # ------------------------------------------------------------------ sending
     def send(self, chat_id: str, text: str, silent: bool = False, kind: str = "reply",

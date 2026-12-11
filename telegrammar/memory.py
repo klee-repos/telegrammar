@@ -37,7 +37,13 @@ CREATE INDEX IF NOT EXISTS messages_time ON messages(time_ms);
 CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT, time_ms INTEGER,
   text TEXT);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS intake(id INTEGER PRIMARY KEY AUTOINCREMENT, time_ms INTEGER,
+  chat_id TEXT, tg_id INTEGER, text TEXT, reply_to_id INTEGER, reply_text TEXT,
+  date_s REAL, status TEXT, UNIQUE(chat_id, tg_id));
 """
+# intake row states (Config.intake="at_least_once"): received -> dispatched (on_message
+# runs) -> queued (not consumed: a turn input) or answered (consumed, or its turn ended).
+INTAKE_STATES = ("received", "dispatched", "queued", "answered")
 
 
 def now_ms() -> int:
@@ -174,6 +180,35 @@ class Memory:
 
     def memories(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self._db().execute("SELECT * FROM memories ORDER BY id")]
+
+    # ------------------------------------------------------------------ intake
+    def intake_add(self, chat_id: str, tg_id: int, text: str, reply_to_id: int | None,
+                   reply_text: str | None, date_s: float | None) -> int | None:
+        """A new owner text, before the offset moves. None: this update came before (the
+        unique index drops it)."""
+        cur = self._db().execute(
+            "INSERT OR IGNORE INTO intake(time_ms, chat_id, tg_id, text, reply_to_id, "
+            "reply_text, date_s, status) VALUES(?, ?, ?, ?, ?, ?, ?, 'received')",
+            (now_ms(), str(chat_id), int(tg_id), text, reply_to_id, reply_text, date_s))
+        return int(cur.lastrowid) if cur.rowcount else None
+
+    def intake_set(self, ids: list[int], status: str) -> None:
+        assert status in INTAKE_STATES
+        if ids:
+            self._db().executemany("UPDATE intake SET status=? WHERE id=?",
+                                   [(status, int(i)) for i in ids])
+
+    def intake_rows(self, status: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._db().execute(
+            "SELECT * FROM intake WHERE status=? ORDER BY id", (status,))]
+
+    def intake_seen(self, chat_id: str, tg_id: int) -> bool:
+        return self._db().execute("SELECT 1 FROM intake WHERE chat_id=? AND tg_id=?",
+                                  (str(chat_id), int(tg_id))).fetchone() is not None
+
+    def intake_prune(self) -> None:
+        self._db().execute("DELETE FROM intake WHERE status='answered' AND time_ms < ?",
+                           (now_ms() - 7 * 86_400_000,))
 
     # ------------------------------------------------------------------ key-value
     def kv_get(self, key: str) -> str | None:
