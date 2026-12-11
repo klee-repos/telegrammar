@@ -59,7 +59,7 @@ def pin_of(app: Path) -> tuple[str, str] | None:
 
 def vendor(app: Path, whl: Path, version: str, hexd: str) -> None:
     old = pin_of(app)
-    if old and old[0] == version and old[1] != hexd:
+    if old and old[0] == version and old[1] != hexd and TAGGED:
         die(f"telegrammar {version} changed (old {old[1]}, new {hexd}). Bump the version.")
     lock = app / "requirements.lock.txt"
     if lock.exists() and (app / "deploy/gcp/sync.sh").exists():
@@ -83,8 +83,16 @@ def vendor(app: Path, whl: Path, version: str, hexd: str) -> None:
     print(f"{app.name}: vendor/{whl.name} {hexd[:12]}")
 
 
+TAGGED = True
+
+
 def main(argv: list[str]) -> int:
+    global TAGGED
     whl, version = wheel()
+    import subprocess
+    # Before the tag, a rebuild of the same version may replace the vendored one.
+    TAGGED = bool(subprocess.run(["git", "-C", str(ROOT), "tag", "-l", f"v{version}"],
+                                 capture_output=True, text=True).stdout.strip())
     if f"telegrammar {version}" not in (ROOT / "CHANGELOG.md").read_text() and \
             f"## {version}" not in (ROOT / "CHANGELOG.md").read_text():
         die(f"CHANGELOG.md has no entry for {version}")
