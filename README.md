@@ -12,7 +12,7 @@
 
 **telegrammar** is a Python library that runs a Telegram chat agent, so Claude answers your messages with your tools and texts back like a person.
 
-You write the tools, and telegrammar runs the conversation. It sends short bubbles with a typing pause between them, and it puts an emoji reaction on every message. Before slow work it sends a "one sec, checking" line, and it remembers the last day. An action that changes something waits for your yes, as a tap on a button or a typed "yes".
+You write the tools, and telegrammar runs the conversation. It sends short bubbles with a typing pause between them, and it puts an emoji reaction on every message. Before slow work it sends a "one sec, checking" line, and it remembers the last day. An action that changes something waits for your yes, as a tap on a button or a typed answer that a model reads.
 
 ## Install
 
@@ -62,9 +62,9 @@ class TeaShop(Toolbox):
         tea = tea.lower()
         if tea not in STOCK:
             raise Unnamed(f"We don't sell {tea}.")
-        # The owner must name the tea; else code asks "Just to be sure: ...?" with buttons.
-        if tea not in " ".join(self.turn.owner_texts).lower() and not self.confirmed:
-            raise Unnamed("The owner did not name the tea.")
+        # The owner must have asked for it; else code asks "Just to be sure: ...?" with buttons.
+        if not self.confirmed and self.read_owner(f"order {count} tins of {tea}") != "yes":
+            raise Unnamed("The owner did not ask for this order.")
         STOCK[tea] += int(count)
         fact = f"Ordered {count} tins of {tea}; we'll have {STOCK[tea]}."
         self.acted(tea, fact)
@@ -130,7 +130,20 @@ A tool raises `Unnamed` when the message does not say clearly what to do. Code t
 Just to be sure: order 2 tea? Say yes and I'll do it.
 ```
 
-A tap on Yes runs the action at once, with no model turn. A tap counts only for that question, from the owner, within 10 minutes. A typed "yes" also works, but only as the next message with nothing between, or as a reply to the question. The model can never confirm an action by itself.
+A tap on Yes runs the action at once, with no model turn. A tap counts only for that question, from the owner, within 10 minutes. A typed answer also works, but only as the next message with nothing between, or as a reply to the question. The model that chats can never confirm an action by itself.
+
+## Reading your words
+
+telegrammar never matches your words against a list or a pattern, because "don't send it" holds "send it". A second model reads them. It has no tools, and it sees your message, one action that code wrote, and the facts that code passes. It answers `yes`, `no`, `neither` or `unread`. Only `yes` runs anything.
+
+Your tool asks the same way with `self.read_owner(action, facts=...)`. Write the action as one plain sentence, with its numbers, and say when it cannot be undone:
+
+```python
+said = self.read_owner("sell all NEAR at the market. This cannot be undone",
+                       facts=["Held: NEAR, ZEC."])
+```
+
+`Config.reader_model` picks the model. Each reading is one `claude -p` call of about a second. To test your tools, set `tools.reader = FakeReader({"sell it": ["sell all NEAR"]})`, which answers from your table. `python3 tests/eval_reader.py` asks a real model about some 270 typed messages.
 
 ## API
 
@@ -142,11 +155,12 @@ A tap on Yes runs the action at once, with no model turn. A tap counts only for 
 | `Chat` | It polls Telegram and runs each turn, with access checks, reactions, typing, bubbles, confirmations and taps. | `run`, `serve` or `ask` |
 | `Memory` | It keeps `chat.db`: the last day of messages, the lasting notes and the Telegram offset. | `Recorder`, so your other processes record what they send |
 | `ClaudeCLI` | It runs one fresh `claude -p` per turn, with your tools over MCP. It drops the answer unless exactly your tools loaded. | `runtime=`, which takes any object with the same `turn()` method |
-| `telegrammar.testing` | It gives a fake Bot API and a fake `claude` that is a real MCP client. | your app's tests |
+| `Reader` | It asks a model with no tools what your message says about one action. | `Config.reader_model`, or `reader=`, which takes any `(Question) -> str` |
+| `telegrammar.testing` | It gives a fake Bot API, a fake `claude` that is a real MCP client, and a `FakeReader`. | your app's tests |
 
 ### Hooks
 
-telegrammar handles each owner text in this order: access check, stale check, store (at-least-once only), stop words, `@command`, `on_message`, the library's yes, and then the turn.
+telegrammar handles each owner text in this order: access check, stale check, store (at-least-once only), stop words, `@command`, `on_message`, the reading of an answer to an open question, and then the turn.
 
 | Hook | Where | When it runs | Thread | Return |
 | --- | --- | --- | --- | --- |
@@ -168,6 +182,7 @@ telegrammar handles each owner text in this order: access check, stale check, st
 ## Rules it keeps
 
 - A forwarded message never reaches the model.
+- Code never decides from a list of words or a pattern what your message means. A model reads it, and anything but a clear yes runs nothing.
 - A message that waited while the bot was away does not run, and the bot says so. The limit is 3 minutes (`stale_s`).
 - telegrammar saves the Telegram offset before a turn runs. With `intake="at_most_once"` (the default), a crash never runs a message twice. With `intake="at_least_once"`, telegrammar stores each text first, and a crash runs it once more after the restart.
 - A tap that waited while the bot was offline is stale (`tap_stale_s`). The Yes button asks the owner to tap again.

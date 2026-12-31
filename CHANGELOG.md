@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0
+
+What the owner typed is now read by a model. Before, a list of yes-phrases and a pattern of "no" words decided it, so a sentence could be taken for its opposite.
+
+Breaking:
+
+- `yes_phrase`, `NO_WORDS`, `Toolbox.yes_words` and `Toolbox.is_yes` are gone.
+- A typed answer to code's question is read by `reading.Reader`: one `claude -p` call with no tools. It costs a model call, about a second, for each owner turn while a question is open.
+- A reaction that the model cannot pick is now a plain 👀, 👍 or ✍. It no longer depends on words in the message.
+
+New:
+
+- `Toolbox.read_owner(action, asked=, facts=, replied_to=)` for an app's own checks, and `Toolbox.replied_texts()`.
+- `Question`, `Reader` and `Chat(reader=)`; `Config.reader_model`, `reader_effort`, `reader_timeout_s` and `reader_bin`.
+- `telegrammar.testing.FakeReader`. `FAKE_CLAUDE` answers a reading from the plan's `"reads"` table.
+- `tests/eval_reader.py` checks a real model on typed messages.
+
 ## 0.2.1
 
 - First release on PyPI: `pip install telegrammar`. MIT license, package metadata. The code is the same as 0.2.0.

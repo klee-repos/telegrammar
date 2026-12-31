@@ -3,9 +3,10 @@
 A fast model (`claude -p --model haiku`, no tools, no MCP server, no app secret) picks one
 emoji that fits the message, from the reactions that Telegram lets a bot set. The pick runs in
 its own thread beside the turn and never delays it. A timeout, an error, an answer outside the
-list, little free memory or a pick that is still busy: a keyword pick reacts instead, so the
-reaction still follows the message. The reaction lands before the bot's first bubble: when the
-model is slower than the turn, the keyword pick goes first and the late model pick is dropped
+list, little free memory or a pick that is still busy: a plain "seen it" emoji reacts instead, so the
+message still gets a reaction. Code reads no words of the message. The reaction lands before the
+bot's first bubble: when the model is slower than the turn, the plain pick goes first and the
+late model pick is dropped
 (a bot has one reaction per message, and a second one would replace it on the owner's screen).
 """
 
@@ -14,7 +15,6 @@ from __future__ import annotations
 import collections
 import json
 import os
-import re
 import subprocess
 import tempfile
 import threading
@@ -63,28 +63,13 @@ def normalize(raw: Any) -> str | None:
     return t if t in SAFE else None
 
 
-# The keyword pick: the first intent that matches, then the first of its emoji that was not
-# used for the last few messages.
-INTENTS = (
-    (r"\b(thanks|thank you|thx|ty|appreciate|cheers)\b", ("🙏", "❤", "🤗")),
-    (r"\b(stop|pause|close|kill|flatten|hard ?stop|get me out|cancel)\b", ("🫡", "👌", "✍")),
-    (r"\b(hi|hey|hello|morning|yo|gm)\b", ("🤝", "🤗", "😎")),
-    (r"\b(nice|great|awesome|amazing|won|love|sweet|lfg)\b", ("🎉", "🔥", "🏆")),
-    (r"\b(ugh|damn|bad|rekt|loss|lost|red)\b", ("😢", "🤯", "💔")),
-    (r"\b(pnl|profit|money|booked|made|earn|up|down)\b", ("👀", "🤓", "💯")),
-    (r"\b(running|status|up and|alive|working|health)\b", ("👌", "👀", "🫡")),
-    (r"\b(start|go|launch|yes|yeah|yep|do it|send it|add|run)\b", ("🔥", "⚡", "👍")),
-    (r"\?", ("🤔", "👀", "🤓")),
-)
+# The pick when the model cannot: "seen it", whatever the message says.
+PLAIN = ("👀", "👍", "✍")
 
 
-def keyword_pick(text: str, avoid: tuple[str, ...] = ()) -> str:
-    """A pick by the words of the message, when the model cannot pick."""
-    t = (text or "").lower()
-    for pattern, picks in INTENTS:
-        if re.search(pattern, t):
-            return next((e for e in picks if e not in avoid), picks[0])
-    return next((e for e in ("👀", "👍", "✍") if e not in avoid), "👀")
+def plain_pick(avoid: tuple[str, ...] = ()) -> str:
+    """The first plain emoji that was not used for the last few messages."""
+    return next((e for e in PLAIN if e not in avoid), PLAIN[0])
 
 
 def mem_available_mb() -> int | None:
@@ -144,15 +129,15 @@ class Reactor:
                          daemon=True).start()
 
     def ensure(self, chat_id: str, message_id: int | None, text: str) -> None:
-        """Before the bot's first bubble: a message with no reaction yet gets the keyword pick
+        """Before the bot's first bubble: a message with no reaction yet gets the plain pick
         now. Never raises."""
         if message_id is None:
             return
         with self._send:
             if self._claim(str(chat_id), int(message_id)):
                 self._react(str(chat_id), int(message_id),
-                            keyword_pick(text, tuple(self._recent)),
-                            "keyword_first_bubble", 0.0, None)
+                            plain_pick(tuple(self._recent)),
+                            "plain_first_bubble", 0.0, None)
 
     def force(self, chat_id: str, message_id: int, emoji: str, source: str = "app") -> None:
         """The app's own reaction: it always goes out, and no pick replaces it later."""
@@ -174,15 +159,15 @@ class Reactor:
             return True
 
     def pick(self, text: str, last: str = "") -> tuple[str, str, str | None]:
-        """(emoji, source, error). source: model, keyword, busy, low_memory, off."""
+        """(emoji, source, error). source: model, plain, busy, low_memory, off."""
         avoid = tuple(self._recent)
         if self.model.lower() in ("", "off", "none"):
-            return keyword_pick(text, avoid), "off", None
+            return plain_pick(avoid), "off", None
         mem = mem_available_mb()
         if mem is not None and mem < MIN_AVAILABLE_MB:
-            return keyword_pick(text, avoid), "low_memory", f"{mem} MB available"
+            return plain_pick(avoid), "low_memory", f"{mem} MB available"
         if not self._picking.acquire(blocking=False):
-            return keyword_pick(text, avoid), "busy", None
+            return plain_pick(avoid), "busy", None
         facts: dict[str, Any] = {"turn_running": _safe(self.turn_running),
                                  "load1": _safe(lambda: round(os.getloadavg()[0], 2))}
         self._tls.facts = facts
@@ -200,22 +185,22 @@ class Reactor:
                                    env={**child_env(self.drop_env), **self.extra_env,
                                         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"})
             if r.returncode != 0:
-                return keyword_pick(text, avoid), "keyword", f"exit {r.returncode}: " \
+                return plain_pick(avoid), "plain", f"exit {r.returncode}: " \
                     f"{(r.stderr or r.stdout).strip()[-200:]}"
             try:
                 out = json.loads(r.stdout)
                 raw = out.get("result")
                 facts["api_ms"] = out.get("duration_api_ms")
             except (ValueError, AttributeError):
-                return keyword_pick(text, avoid), "keyword", "not JSON"
+                return plain_pick(avoid), "plain", "not JSON"
             emoji = normalize(raw)
             if emoji is None:
-                return keyword_pick(text, avoid), "keyword", f"not allowed: {str(raw)[:20]!r}"
+                return plain_pick(avoid), "plain", f"not allowed: {str(raw)[:20]!r}"
             return emoji, "model", None
         except subprocess.TimeoutExpired:
-            return keyword_pick(text, avoid), "keyword", f"timeout {self.timeout_s:.0f} s"
+            return plain_pick(avoid), "plain", f"timeout {self.timeout_s:.0f} s"
         except OSError as exc:
-            return keyword_pick(text, avoid), "keyword", f"{type(exc).__name__}: {exc}"
+            return plain_pick(avoid), "plain", f"{type(exc).__name__}: {exc}"
         finally:
             facts["mem_end_mb"] = _safe(mem_available_mb)
             self._picking.release()
@@ -226,7 +211,7 @@ class Reactor:
         try:
             emoji, source, error = self.pick(text, last)
         except Exception as exc:  # noqa: BLE001 - a reaction never costs the chat
-            emoji, source, error = keyword_pick(text), "keyword", f"{type(exc).__name__}: {exc}"
+            emoji, source, error = plain_pick(), "plain", f"{type(exc).__name__}: {exc}"
         latency = (time.monotonic() - started) * 1000
         facts = dict(getattr(self._tls, "facts", {}) or {})
         with self._send:

@@ -51,7 +51,7 @@ def world(tmp_path, monkeypatch):
     chat.cfg.peek_every_s = 0.2
 
     def set_plan(*steps):
-        plan.write_text(json.dumps({"steps": list(steps)}))
+        plan.write_text(json.dumps({"steps": list(steps), "reads": {"yes": "yes"}}))
         (tmp_path / "plan.json.used").unlink(missing_ok=True)
 
     def step():

@@ -15,9 +15,11 @@ from telegrammar.runtime import ClaudeCLI
 from telegrammar.testing import FAKE_CLAUDE, FakeTelegram
 
 
-class Shop(Toolbox):
-    yes_words = frozenset({"ship it"})
+# What the test says each typed answer means (testing/reader.py); no words are read.
+READS = {"yes": "yes", "ship it": "yes"}
 
+
+class Shop(Toolbox):
     def __init__(self):
         super().__init__()
         self.orders = []
@@ -105,7 +107,7 @@ def env(tmp_path, monkeypatch):
     chats = []
 
     def set_plan(*steps):
-        plan.write_text(json.dumps({"steps": list(steps)}))
+        plan.write_text(json.dumps({"steps": list(steps), "reads": READS}))
         (tmp_path / "plan.json.used").unlink(missing_ok=True)
 
     def new(**kw):
@@ -183,7 +185,7 @@ def test_the_span_factory_gets_new_trace_for_a_turn(env):
 
 
 # ---------------------------------------------------------------------- F2
-def test_an_app_yes_word_confirms(env):
+def test_an_answer_read_as_yes_confirms(env):
     tg, new, set_plan, step, runs, tmp = env
     chat, tools = new()
     set_plan({"match": "more", "calls": [{"tool": "order", "args": {"item": "oolong", "count": 2}}],

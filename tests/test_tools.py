@@ -2,10 +2,9 @@
 import json
 from typing import Annotated
 
-import pytest
-
-from telegrammar import Refuse, Toolbox, Unnamed, tool, yes_phrase
+from telegrammar import Refuse, Toolbox, Unnamed, tool
 from telegrammar.rpc import Call
+from telegrammar.testing import FakeReader
 
 
 class Shop(Toolbox):
@@ -68,6 +67,7 @@ def test_errors_and_refusals_are_answers_not_crashes():
 
 def test_an_unnamed_action_asks_and_only_the_next_yes_runs_it():
     tb = Shop()
+    tb.reader = FakeReader({"yes": "yes", "no wait": "no"})
     tb.begin_turn(["order more of that"], [100])
     err, text = run(tb, "order", item="tea", count=2)
     assert err and "Not done yet" in text
@@ -85,6 +85,7 @@ def test_an_unnamed_action_asks_and_only_the_next_yes_runs_it():
 
 def test_a_reply_yes_counts_and_another_action_does_not():
     tb = Shop()
+    tb.reader = FakeReader({"yes": "yes", "ok do it": "yes"})
     tb.begin_turn(["purge"], [100])
     assert run(tb, "purge")[0]
     tb.turn.confirm["question"] = "q"
@@ -97,6 +98,7 @@ def test_a_reply_yes_counts_and_another_action_does_not():
 
 def test_a_no_closes_the_question():
     tb = Shop()
+    tb.reader = FakeReader({"no wait": "no"})
     tb.begin_turn(["purge"], [100])
     run(tb, "purge")
     tb.turn.confirm["question"] = "q"
@@ -108,6 +110,7 @@ def test_a_no_closes_the_question():
 def test_the_confirmation_expires():
     now = [1000.0]
     tb = Shop()
+    tb.reader = FakeReader({"yes": "yes"})
     tb.wall = lambda: now[0]
     tb.begin_turn(["purge"], [100])
     run(tb, "purge")
@@ -116,12 +119,6 @@ def test_the_confirmation_expires():
     now[0] += tb.confirm_s + 1
     tb.begin_turn(["yes"], [102])
     assert run(tb, "purge")[0]
-
-
-@pytest.mark.parametrize("text,yes", [("Yes!", True), ("ok do it please", True), ("yes?", False),
-                                      ("yes but later", False), ("👍", True), ("sure", True)])
-def test_yes_phrase(text, yes):
-    assert bool(yes_phrase(text)) is yes
 
 
 def test_remember_takes_only_the_owners_words(tmp_path):

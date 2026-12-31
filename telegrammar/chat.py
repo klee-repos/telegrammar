@@ -12,7 +12,7 @@ Rules in code (each has a test):
 - a stop signal only sets a flag: a tool that started ends, its result goes out, and then the
   loop stops;
 - an action that needs the owner's yes runs only on a tap of Yes on code's own question, or on
-  a whole yes as the very next message (tools.py).
+  a yes, read by a model, as the very next message (tools.py, reading.py).
 
 The answer reads like a person texting: an emoji reaction on each owner message at once, one
 bubble for each block of the model's text, a long block cut at sentence ends, a short "typing"
@@ -40,6 +40,10 @@ from typing import Any, Callable
 from . import trace
 from .memory import Memory
 from .react import Reactor
+from .reading import EFFORT as READER_EFFORT
+from .reading import MODEL as READER_MODEL
+from .reading import TIMEOUT_S as READER_TIMEOUT_S
+from .reading import Question, Reader
 from .rpc import Call, ToolServer
 from .runtime import AgentError, ClaudeCLI
 from .telegram import API, Telegram, TelegramError
@@ -104,7 +108,7 @@ class Config:
     effort: str | None = None
     claude_bin: str = "claude"
     timeout_s: float = 180.0
-    react_model: str = "haiku"        # "off": keyword picks only
+    react_model: str = "haiku"        # "off": no model picks a reaction
     reactions: bool = True
     drop_env: tuple[str, ...] = ()    # env prefixes the model's process never gets
     api: str = API
@@ -126,6 +130,10 @@ class Config:
     poll_time_load: Callable[[], float | None] | None = None
     poll_time_save: Callable[[float], None] | None = None
     react_bin: str | None = None      # the `claude` for reactions (default: claude_bin)
+    reader_model: str = READER_MODEL  # reads what the owner's words ask for (reading.py)
+    reader_effort: str | None = READER_EFFORT
+    reader_timeout_s: float = READER_TIMEOUT_S
+    reader_bin: str | None = None     # the `claude` that reads them (default: claude_bin)
     poll_s: float = 20.0              # the long-poll wait of getUpdates
     server_name: str | None = None    # the MCP server name (default: name)
     max_turns: int | None = None      # --max-turns for each turn
@@ -247,7 +255,8 @@ class Chat:
     def __init__(self, config: Config, tools: Toolbox, *, runtime: Any = None,
                  telegram: Telegram | None | bool = True,
                  log: Callable[[str], None] = print,
-                 wall: Callable[[], float] = time.time) -> None:
+                 wall: Callable[[], float] = time.time,
+                 reader: Callable[[Question], str] | None = None) -> None:
         """`telegram`: True makes the Bot API client from the config; None runs without
         Telegram (`ask`: one turn in a terminal, nothing sent or remembered)."""
         self.cfg = config
@@ -265,6 +274,12 @@ class Chat:
         self.memory = Memory(config.state_dir, config.name)
         self.tools = tools
         tools.memory = self.memory if self.live else None
+        if reader is not None:
+            tools.reader = reader
+        elif tools.reader is None:
+            tools.reader = Reader(config.reader_model, config.reader_bin or config.claude_bin,
+                                  config.reader_timeout_s, config.reader_effort,
+                                  config.drop_env, config.child_env)
         tools.bubbles = lambda: self._bubbles
         tools.wall = wall
         tools.stopping = self.stop.is_set

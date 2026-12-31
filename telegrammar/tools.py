@@ -11,9 +11,11 @@ code decides whether it may run:
 - An action that needs the owner's explicit yes raises `Unnamed` (or is marked
   `confirm="always"`). Code then asks "Just to be sure: ...?" as the last bubble, with Yes/No
   buttons. The action runs only on a tap of Yes on that question, or when the owner's next
-  message is a whole yes (the very next Telegram message after the question, or a reply to
+  message says yes to it (the very next Telegram message after the question, or a reply to
   it) and the model calls the same tool with the same arguments. The model can never confirm
   on its own.
+- Code never matches the owner's words. Whether they ask for an action, or say yes or no to a
+  question, is read by a second model with no tools (`read_owner`, reading.py).
 - Every tool handler runs in the main thread of the chat process (see rpc.py). A handler
   that raises `Refuse` sends its text to the model as the tool error; any other exception is
   an error answer too, never a crash.
@@ -26,14 +28,13 @@ Hooks an app may override, and where they run (README, "Hooks"): `context()`,
 the chat's side worker thread (one item at a time; no turn starts while it works).
 
 The order for each owner text: auth, stale, dedup (at-least-once), stop words, @command,
-on_message, the library's yes, the turn.
+on_message, the reading of an answer to an open question, the turn.
 """
 
 from __future__ import annotations
 
 import inspect
 import json
-import re
 import secrets
 import time
 import types
@@ -43,18 +44,11 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Union
 
 from . import trace
+from .reading import NEITHER, NO, UNREAD, YES, Question
 from .rpc import Call, ToolSpec
 
 # A question of code ("Just to be sure: pause ZEC?") waits this long for the owner's yes.
 CONFIRM_S = 10 * 60
-YES = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "go", "go ahead", "do it", "start it",
-       "send it", "let's go", "lets go", "👍", "yes go", "yes start it", "ok go", "ok do it",
-       "yes do it", "yeah do it", "yep do it", "sure go ahead", "ok go ahead", "yes go ahead",
-       "yes please", "y"}
-NO_WORDS = re.compile(r"(?<![a-z])(no|nah|nope|cancel|don'?t|wait|hold on|stop|not yet)"
-                      r"(?![a-z])", re.I)
-
-
 class Refuse(Exception):
     """The tool does not run. The text goes to the model as the tool error."""
 
@@ -62,21 +56,6 @@ class Refuse(Exception):
 class Unnamed(Refuse):
     """The owner did not say clearly enough what to do. Code then asks the owner to confirm
     the exact action, in its own words, as the last bubble of the turn."""
-
-
-def _plain(text: str) -> str:
-    t = " ".join((text or "").lower().replace("’", "'").split())
-    return re.sub(r"^[\s.,!]+|[\s.,!]+$", "", t)
-
-
-def yes_phrase(text: str, extra: frozenset[str] | set[str] | tuple[str, ...] = ()) -> str | None:
-    """The yes-phrase when the WHOLE text is one ("Yes!", "ok do it please"), else None. A
-    question is never a yes. `extra`: an app's own yes-phrases ("close it")."""
-    if (text or "").strip().endswith("?"):
-        return None
-    t = " ".join(_plain(text).replace(",", " ").split())
-    t = re.sub(r"^(please)\s+|\s+(please|thanks|thank you|thx)$", "", t).strip(" ,")
-    return t if t in YES or t in extra else None
 
 
 # ---------------------------------------------------------------------- declaring tools
@@ -226,6 +205,7 @@ class Turn:
     stopped_by_owner: bool = False   # the owner's stop word ended it
     crashed: bool = False            # turn() raised an unexpected exception
     model_bubbles: int = 0           # model and interim bubbles sent in this turn
+    readings: dict[Question, str] = field(default_factory=dict)   # what read_owner answered
 
 
 @dataclass
@@ -251,8 +231,9 @@ class Toolbox:
     # remember / forget: the owner's lasting notes, shown at the top of each turn.
     memory_tools = True
     confirm_s = CONFIRM_S
-    # An app's own whole yes-phrases, on top of the library's ("close it").
-    yes_words: frozenset[str] = frozenset()
+    # What reads the owner's words: (Question) -> "yes" | "no" | "neither" | "unread". The chat
+    # sets it (reading.Reader); a test may set its own (testing.FakeReader).
+    reader: Callable[[Question], str] | None = None
 
     def __init__(self) -> None:
         self.memory: Any = None           # telegrammar.memory.Memory, or None (terminal turn)
@@ -338,9 +319,6 @@ class Toolbox:
         """A failed turn (an AgentError). A text replaces the fixed line; None keeps it."""
         return None
 
-    def is_yes(self, text: str) -> bool:
-        return yes_phrase(text, self.yes_words) is not None
-
     def close(self) -> list[str] | None:
         """The chat stops. Texts returned here go to the owner before Telegram closes."""
         return None
@@ -362,8 +340,40 @@ class Toolbox:
                          reply_ids=list(reply_ids) if reply_ids else
                          ([reply_to_id] if replied_to else []), tapped=tapped)
         pa = self.pending_action
-        if pa is not None and pa.open and any(NO_WORDS.search(t) for t in owner_texts):
+        if pa is not None and pa.open and owner_texts and self.read_answer(pa) == NO:
             pa.open = False
+
+    # ------------------------------------------------------------------ the owner's words
+    def read_owner(self, action: str, *, asked: str = "", facts: tuple[str, ...] | list[str] = (),
+                   replied_to: list[str] | None = None) -> str:
+        """What the owner's message of this turn says about one action: "yes" (do it), "no"
+        (don't, or not yet), "neither", or "unread" (it could not be read, so nothing counts as
+        said). `action`, `asked` and `facts` are words that code wrote. `replied_to`: the bot
+        messages the message may point at (default: `replied_texts`)."""
+        t = self.turn
+        if not t.owner_texts:
+            return NEITHER
+        q = Question(action, tuple(t.owner_texts), asked,
+                     tuple(self.replied_texts() if replied_to is None else replied_to),
+                     tuple(facts))
+        if q not in t.readings:
+            if self.reader is None:
+                trace.emit("chat.read", severity="ERROR", action=action, verdict=UNREAD,
+                           error="no reader is set")
+                return UNREAD
+            t.readings[q] = self.reader(q)
+        return t.readings[q]
+
+    def read_answer(self, pa: PendingAction) -> str:
+        """What the owner's message says to code's own question."""
+        return self.read_owner(self.question_for(pa.tool, pa.args), asked=pa.question)
+
+    def replied_texts(self) -> list[str]:
+        """The bot messages the owner replied to, without code's own questions: only a yes to
+        that exact question uses one."""
+        t = self.turn
+        ids = list(t.reply_ids) + [None] * (len(t.replies) - len(t.reply_ids))
+        return [r for r, i in zip(t.replies, ids) if i is None or i not in self.question_ids]
 
     def acted(self, key: str | None, fact: str) -> None:
         """An action ran. `fact`: one casual sentence about the real result. `key`: a word the
@@ -410,19 +420,17 @@ class Toolbox:
 
     def confirm_rule(self, name: str, args: dict[str, Any]) -> bool:
         """True when this call is the action that code asked the owner to confirm, and the
-        owner's text of this turn is a whole yes-phrase that is the very next message after
-        the question (or a Telegram reply to it)."""
+        owner's text of this turn says yes to it and is the very next message after the
+        question (or a Telegram reply to it)."""
         pa, t = self.pending_action, self.turn
         if pa is None or not pa.open or self.wall() - pa.shown_s > self.confirm_s:
             return False
         if pa.key != self.key(name, args) or len(t.owner_texts) != 1:
             return False
-        if not self.is_yes(t.owner_texts[0]):
-            return False
         mid = t.msg_ids[0] if t.msg_ids else None
-        return (mid is not None and mid == pa.anchor + 1 and
-                (t.reply_to_id is None or t.reply_to_id in pa.ids)) or \
-            (t.reply_to_id is not None and t.reply_to_id in pa.ids)
+        next_one = mid is not None and mid == pa.anchor + 1 and t.reply_to_id is None
+        reply = t.reply_to_id is not None and t.reply_to_id in pa.ids
+        return (next_one or reply) and self.read_answer(pa) == YES
 
     def confirm_delivered(self, chat_id: str, mid: int, nonce: str | None = None,
                           buttons: bool = False) -> None:

@@ -29,9 +29,9 @@ class TeaShop(Toolbox):
         tea = tea.lower()
         if tea not in STOCK:
             raise Unnamed(f"We don't sell {tea}.")
-        # The owner must name the tea; else code asks "Just to be sure: ...?" with buttons.
-        if tea not in " ".join(self.turn.owner_texts).lower() and not self.confirmed:
-            raise Unnamed("The owner did not name the tea.")
+        # The owner must have asked for it; else code asks "Just to be sure: ...?" with buttons.
+        if not self.confirmed and self.read_owner(f"order {count} tins of {tea}") != "yes":
+            raise Unnamed("The owner did not ask for this order.")
         STOCK[tea] += int(count)
         fact = f"Ordered {count} tins of {tea}; we'll have {STOCK[tea]}."
         self.acted(tea, fact)

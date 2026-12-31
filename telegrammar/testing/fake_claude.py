@@ -18,6 +18,8 @@ the MCP call before the tool_use line is printed (a race the chat must survive).
 code after `go` in the owner's message, and "$LAST_CODE" is the `code` of the last tool result.
 A step with "replay": FILE prints that file byte for byte in place of a run.
 With no plan step, it calls no tool and answers "Hello.".
+A reading call (reading.py: `--output-format json` with the reading prompt) is answered from the
+plan's "reads" table (testing/reader.py says its shape), with no step used.
 Every run appends {"argv", "env", "owner", "prompt"} as one line to $FAKE_CHAT_LOG.
 $FAKE_CHAT_BUILTINS (a comma list) names the built-in tools the chat must allow; they join the
 init tool list. $FAKE_CHAT_REJECT names a flag: with it in argv, the fake exits 1 with
@@ -31,6 +33,11 @@ import re
 import subprocess
 import sys
 import time
+
+# Run as a script (Config(claude_bin=FAKE_CLAUDE)), so it finds its own package by path.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from telegrammar.reading import PROMPT  # noqa: E402
+from telegrammar.testing.reader import answer  # noqa: E402
 
 BUILTINS = [b for b in os.environ.get("FAKE_CHAT_BUILTINS", "").split(",") if b]
 NEED = (("--tools", ",".join(BUILTINS)), ("--setting-sources", ""),
@@ -87,8 +94,28 @@ def subst(args: dict, owner: str, last_code: str | None) -> dict:
     return res
 
 
+def read_reply(argv: list[str]) -> int | None:
+    """A reading call, answered from the plan's "reads". None when this is not one."""
+    if "--system-prompt" not in argv or argv[argv.index("--system-prompt") + 1] != PROMPT:
+        return None
+    q = json.loads(sys.stdin.read())
+    path = os.environ.get("FAKE_CHAT_PLAN")
+    table = json.load(open(path)).get("reads", {}) if path and os.path.exists(path) else {}
+    word = answer(table, q["action"], "\n".join(q["owner_message"]), q.get("bot_asked", ""))
+    log = os.environ.get("FAKE_CHAT_READS")
+    if log:
+        with open(log, "a") as fh:
+            fh.write(json.dumps({"question": q, "answer": word}) + "\n")
+    out({"type": "result", "subtype": "success", "is_error": False, "result": word,
+         "total_cost_usd": 0})
+    return 0
+
+
 def main() -> int:
     argv = sys.argv[1:]
+    read = read_reply(argv)
+    if read is not None:
+        return read
     reject = os.environ.get("FAKE_CHAT_REJECT")
     if reject and reject in argv:
         log = os.environ.get("FAKE_CHAT_LOG")

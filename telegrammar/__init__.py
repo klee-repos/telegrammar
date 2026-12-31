@@ -11,15 +11,15 @@
          Tools()).serve()
 """
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 from .chat import Chat, Config, Incoming, Lines, Tap  # noqa: E402
 from .memory import Memory, Recorder  # noqa: E402
+from .reading import Question, Reader  # noqa: E402
 from .runtime import AgentError, ClaudeCLI, TurnResult  # noqa: E402
 from .telegram import Telegram, TelegramError  # noqa: E402
-from .tools import (Message, NextTurn, Refuse, Toolbox, Unnamed, command, tool,  # noqa: E402
-                    yes_phrase)
+from .tools import Message, NextTurn, Refuse, Toolbox, Unnamed, command, tool  # noqa: E402
 
 __all__ = ["Chat", "Config", "Incoming", "Lines", "Tap", "Memory", "Recorder", "AgentError",
            "ClaudeCLI", "TurnResult", "Telegram", "TelegramError", "Message", "NextTurn",
-           "Refuse", "Toolbox", "Unnamed", "command", "tool", "yes_phrase"]
+           "Refuse", "Toolbox", "Unnamed", "command", "tool", "Question", "Reader"]
