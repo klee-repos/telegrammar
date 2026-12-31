@@ -48,6 +48,7 @@ Rules:
 - When the action cannot be undone, a message that could be either a request or a question about what the bot would do ("would you close it?", "will you ever close it?") is neither. "Can you close it?" is a request.
 - When the owner picks by something the input does not show ("the losers", "the green ones", "the big one"), answer neither.
 - An order that covers this one along with others ("all", "everything", "both", a list that holds it) asks for it. One that leaves it out ("everything but NEAR") does not.
+- An order to do this and then undo it ("sell it and buy it back") is neither.
 - A yes with something added that leaves this action as it is stays a yes ("yes please, thanks"). A yes that changes it, limits it or delays it does not.
 - Where the action pauses for some length of time or sets something to a value, the owner must give that length or value in their own words, or say yes to a "bot_asked" that states it. Asking without it is neither.
 - "you" and "yourself" mean the chat bot the owner is typing to, never some other service it can restart or stop.

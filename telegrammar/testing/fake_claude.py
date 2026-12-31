@@ -34,10 +34,10 @@ import subprocess
 import sys
 import time
 
-# Run as a script (Config(claude_bin=FAKE_CLAUDE)), so it finds its own package by path.
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from telegrammar.reading import PROMPT  # noqa: E402
-from telegrammar.testing.reader import answer  # noqa: E402
+# Run as a script (Config(claude_bin=FAKE_CLAUDE)), it finds its own package by path.
+if not __package__:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))))
 
 BUILTINS = [b for b in os.environ.get("FAKE_CHAT_BUILTINS", "").split(",") if b]
 NEED = (("--tools", ",".join(BUILTINS)), ("--setting-sources", ""),
@@ -96,7 +96,13 @@ def subst(args: dict, owner: str, last_code: str | None) -> dict:
 
 def read_reply(argv: list[str]) -> int | None:
     """A reading call, answered from the plan's "reads". None when this is not one."""
-    if "--system-prompt" not in argv or argv[argv.index("--system-prompt") + 1] != PROMPT:
+    # A turn streams its output; a reading asks for one json result. The package is imported
+    # only then, so a turn starts as fast as before and an app's timing tests still hold.
+    if "--system-prompt" not in argv or ("--output-format", "json") not in zip(argv, argv[1:]):
+        return None
+    from telegrammar.reading import PROMPT
+    from telegrammar.testing.reader import answer
+    if argv[argv.index("--system-prompt") + 1] != PROMPT:
         return None
     q = json.loads(sys.stdin.read())
     path = os.environ.get("FAKE_CHAT_PLAN")
